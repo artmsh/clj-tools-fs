@@ -26,6 +26,7 @@
 (set! *warn-on-reflection* true)
 
 (def ^:private no-follow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+(def ^:private follow (make-array LinkOption 0))
 (def ^:private no-attrs (make-array FileAttribute 0))
 (def ^:private no-copy-opts (make-array CopyOption 0))
 
@@ -138,7 +139,18 @@
     ;; setter only interprets the permission bits anyway, but strip type
     ;; bits explicitly so a caller passing lstat's own :mode straight back
     ;; can't accidentally depend on that.
-    (Files/setAttribute (->path path) "unix:mode" (Integer/valueOf (bit-and (int mode) 07777)) no-follow)
+    ;;
+    ;; `follow`, not `no-follow`, deliberately: there is no portable lchmod
+    ;; (see the Host protocol's `chmod!` docstring), so this always follows
+    ;; a symlink at `path` to its target, matching that documented
+    ;; contract. Passing NOFOLLOW_LINKS anyway would not buy never-follow
+    ;; semantics — it silently still follows through on macOS, but on
+    ;; Linux (which truly has no lchmod at all) it makes
+    ;; `Files/setAttribute` throw FileSystemException on any symlink path
+    ;; instead. (`follow` — an empty LinkOption array — rather than
+    ;; omitting the arg entirely: bb's sci interop can't resolve the
+    ;; 3-arg call against this varargs method.)
+    (Files/setAttribute (->path path) "unix:mode" (Integer/valueOf (bit-and (int mode) 07777)) follow)
     nil)
 
   (set-mtime! [_ path mtime-ms]
