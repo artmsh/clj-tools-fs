@@ -14,12 +14,16 @@
     key exists now so wave 2 can add `:hash`-provenance clauses (backed by
     `:verify :bytes`, charter decision 7) without changing this shape.
   - `:crash` — always `:atomic`: every op here is either a single atomic
-    syscall (mkdir/rename/unlink/rmdir) or a tmp-write + fsync +
-    atomic-rename (write/copy) — see `corevector.fs.host`. Wave 2's
-    trash-staged `rm` (art/corevector-fs#5, when `apply!`/`recover!` are
-    given `:journal`) stays `:atomic` too: it swaps the single `unlink`
-    syscall for a single `rename` into the journal's trash dir, not a
-    multi-step sequence — no shape change needed after all.
+    syscall (mkdir/rename/unlink/rmdir/chmod/utimes/symlink) or a
+    tmp-write + fsync + atomic-rename (write/copy) — see
+    `corevector.fs.host`. Wave 2's trash-staged `rm` (art/corevector-fs#5,
+    when `apply!`/`recover!` are given `:journal`) stays `:atomic` too: it
+    swaps the single `unlink` syscall for a single `rename` into the
+    journal's trash dir, not a multi-step sequence. `:chmod`/`:utimes`
+    stay `:atomic` under `:journal` too, for the same reason: capturing
+    the prior mode/mtime for `rollback!` (`corevector.fs`'s `undo-op!`) is
+    an `lstat` — a read, not a second mutating syscall — before the one
+    `chmod`/`utimes` call.
   - `:recover` — always `:reconverge` in wave 1 (recovery = re-plan against
     the same desired state, charter decision 4); there's no journal yet
     (wave 2) to recover *from*, so this is a documented placeholder."
@@ -122,6 +126,45 @@
    :crash :atomic
    :recover :reconverge})
 
+(defn chmod
+  "Op: set `path`'s POSIX permission bits to `mode` (an int; see
+  `corevector.fs.host/chmod!`). `path` must already exist — any type, but
+  note `chmod!` follows a symlink at `path` to its target (no portable
+  `lchmod`; see that docstring) — unlike `utimes` below."
+  [path mode]
+  {:op :chmod
+   :path path
+   :mode mode
+   :pre [{:path path :kind :present :provenance :stat}]
+   :crash :atomic
+   :recover :reconverge})
+
+(defn utimes
+  "Op: set `path`'s mtime to `mtime-ms` (epoch milliseconds). `path` must
+  already exist; never dereferences a symlink at `path`."
+  [path mtime-ms]
+  {:op :utimes
+   :path path
+   :mtime-ms mtime-ms
+   :pre [{:path path :kind :present :provenance :stat}]
+   :crash :atomic
+   :recover :reconverge})
+
+(defn symlink
+  "Op: create a symlink at `path` whose content is the verbatim string
+  `target` (creation only — charter decision 2 scopes wave 2's metadata
+  ops to creating symlinks, not retargeting one that already exists;
+  that's an `rm` + `symlink`). `target` is never validated or resolved —
+  a dangling symlink is legal — so unlike `copy`/`mv`, this has no `:pre`
+  clause on `target` at all; `path` itself must be absent."
+  [path target]
+  {:op :symlink
+   :path path
+   :target target
+   :pre (into [{:path path :kind :absent :provenance :stat}] (parent-dir-clause path))
+   :crash :atomic
+   :recover :reconverge})
+
 ;; ---------------------------------------------------------------------
 ;; canonical ordering
 
@@ -165,6 +208,14 @@
 (defn- default-file-entry [size]
   {:type :file :size size :mtime-ms 0 :mode 0644 :nlink 1 :ino -1 :dev -1})
 
+(defn- default-symlink-entry
+  "`:size` mirrors what a real `lstat` reports for a symlink: the byte
+  length of its own target string, not anything about what it points at
+  (never resolved — charter decision 2)."
+  [target]
+  {:type :symlink :size (utf8-byte-length target) :mtime-ms 0 :mode 0777
+   :nlink 1 :ino -1 :dev -1 :target target})
+
 (defn- subtree-range
   "All `[path entry]` pairs in `snap` equal to `prefix`, or lexically under
   it (`prefix/...`)."
@@ -201,7 +252,10 @@
             (as-> snap s
               (reduce (fn [s [p _]] (dissoc s p)) s moved)
               (reduce (fn [s [p e]] (assoc s (rewrite-prefix p from to) e)) s moved))
-            snap))))
+            snap))
+    :chmod (update snap (:path op) assoc :mode (:mode op))
+    :utimes (update snap (:path op) assoc :mtime-ms (:mtime-ms op))
+    :symlink (assoc snap (:path op) (default-symlink-entry (:target op)))))
 
 ;; ---------------------------------------------------------------------
 ;; check: zero-IO, complete conflict scan
@@ -243,6 +297,7 @@
     :write [(:path op)]
     :copy [(:to op)]
     :mv [(:to op)]
+    :symlink [(:path op)]
     []))
 
 (defn check
@@ -323,10 +378,13 @@
     :copy {:op :copy :verb :create :from (:from op) :to (:to op)}
     :mv {:op :mv :verb :rename :from (:from op) :to (:to op)}
     :rm {:op :rm :verb :delete :path (:path op)}
-    :rmdir {:op :rmdir :verb :delete :path (:path op)}))
+    :rmdir {:op :rmdir :verb :delete :path (:path op)}
+    :chmod {:op :chmod :verb :modify :path (:path op)}
+    :utimes {:op :utimes :verb :modify :path (:path op)}
+    :symlink {:op :symlink :verb :create :path (:path op)}))
 
 (defn- itemize-line [{:keys [op verb path from to]}]
-  (let [flag (case verb :create "+" :delete "-" :rename "~")
+  (let [flag (case verb :create "+" :delete "-" :rename "~" :modify "!")
         kind (case op (:mkdir :rmdir) "d" "f")]
     (case verb
       :rename (str "~" kind " " from " -> " to)

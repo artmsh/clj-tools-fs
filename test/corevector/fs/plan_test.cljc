@@ -10,7 +10,8 @@
 
 (deftest op-constructors-shape
   (doseq [op [(plan/mkdir "x") (plan/mv "a" "b") (plan/copy "a" "b")
-              (plan/write "a" "hi") (plan/rm "a") (plan/rmdir "a")]]
+              (plan/write "a" "hi") (plan/rm "a") (plan/rmdir "a")
+              (plan/chmod "a" 0644) (plan/utimes "a" 0) (plan/symlink "a" "b")]]
     (is (= #{:op :pre :crash :recover} (set (keys (select-keys op [:op :pre :crash :recover])))))
     (is (= :atomic (:crash op)))
     (is (= :reconverge (:recover op)))
@@ -84,6 +85,31 @@
   (let [s (plan/simulate snap0 [(plan/copy "d/f.txt" "d/f2.txt")])]
     (is (contains? s "d/f.txt"))
     (is (= (:size (get s "d/f.txt")) (:size (get s "d/f2.txt"))))))
+
+(deftest simulate-chmod-and-utimes-update-fields-in-place
+  (let [s (plan/simulate snap0 [(plan/chmod "d/f.txt" 0600) (plan/utimes "d/f.txt" 999)])]
+    (is (= 0600 (:mode (get s "d/f.txt"))))
+    (is (= 999 (:mtime-ms (get s "d/f.txt"))))
+    ;; only the targeted fields move — :size/:type untouched
+    (is (= 5 (:size (get s "d/f.txt"))))
+    (is (= :file (:type (get s "d/f.txt"))))))
+
+(deftest simulate-symlink-creates-entry-with-verbatim-target
+  (let [s (plan/simulate snap0 [(plan/symlink "link" "../nowhere")])]
+    (is (= :symlink (:type (get s "link"))))
+    (is (= "../nowhere" (:target (get s "link"))))))
+
+(deftest check-chmod-utimes-reject-absent-path
+  (is (not (:ok? (plan/check snap0 [(plan/chmod "missing" 0644)]))))
+  (is (not (:ok? (plan/check snap0 [(plan/utimes "missing" 0)]))))
+  (is (:ok? (plan/check snap0 [(plan/chmod "d/f.txt" 0600)]))))
+
+(deftest check-symlink-target-is-never-validated
+  ;; a dangling target is legal — no :pre clause on it at all, unlike
+  ;; mv/copy's `to`.
+  (is (:ok? (plan/check snap0 [(plan/symlink "link" "nowhere/at/all")])))
+  (is (not (:ok? (plan/check snap0 [(plan/symlink "d" "x")])))) ; :path must be absent
+  (is (not (:ok? (plan/check snap0 [(plan/symlink "nope/link" "x")]))))) ; parent must exist
 
 (deftest dry-run-itemizes-in-canonical-order-with-conflicts
   (let [{:keys [ok? items]} (plan/dry-run snap0 [(plan/mkdir "d") (plan/write "d/f.txt" "x")])]

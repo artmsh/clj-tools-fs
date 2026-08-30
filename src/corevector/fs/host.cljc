@@ -50,6 +50,33 @@
     "Atomic, same-filesystem rename. No-replace: throws if `to` already
     exists. Both `from` and `to` must be within `host`'s writable scope.")
 
+  (chmod! [host path mode]
+    "Set `path`'s POSIX permission bits to `mode` (an int, same encoding as
+    `lstat`'s `:mode` — permission bits only; implementations must not
+    require or interpret the type bits `lstat` also packs into `:mode`).
+    Unlike every other method here, this *does* follow a symlink at
+    `path` to its target: POSIX `chmod(2)` always does, and unlike
+    `set-mtime!` below there is no portable `lchmod`-equivalent (Linux
+    exposes none at all; it's a BSD-only extension elsewhere) — so a
+    caller `chmod!`ing a `:symlink` entry is chmod'ing what it points to.
+    Charter decision 2's never-follow stance is about *resolution*
+    (existence/type checks); this is a platform ceiling on this one
+    write, not an exception to that.")
+
+  (set-mtime! [host path mtime-ms]
+    "Set `path`'s mtime to `mtime-ms` (epoch milliseconds, same encoding as
+    `lstat`'s `:mtime-ms`). Acts on `path` itself, never what it points to
+    — unlike `chmod!` above, this one has a real portable never-follow
+    primitive to sit on (`utimensat(2)`'s `AT_SYMLINK_NOFOLLOW`, exposed
+    by `java.nio.file`'s `LinkOption/NOFOLLOW_LINKS`).")
+
+  (make-symlink! [host path target]
+    "Create a symlink at `path` whose content is the verbatim string
+    `target` — not resolved, not joined against any directory, not
+    required to point at anything that exists (a dangling symlink is
+    legal; charter decision 2 keeps resolution never-follow, so nothing
+    here ever validates `target`). Throws if `path` already exists.")
+
   (write-file! [host path content durability]
     "Atomically create `path` with string `content` (UTF-8 — encoding is
     the Host's job precisely so this protocol, and everything above it,

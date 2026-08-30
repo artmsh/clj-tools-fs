@@ -132,6 +132,24 @@
                 (into-array CopyOption [java.nio.file.StandardCopyOption/ATOMIC_MOVE]))
     nil)
 
+  (chmod! [_ path mode]
+    ;; unmasked to the permission bits `lstat` already reports (attrs->entry
+    ;; reads the raw "unix:mode" int, type bits included) — the unix view's
+    ;; setter only interprets the permission bits anyway, but strip type
+    ;; bits explicitly so a caller passing lstat's own :mode straight back
+    ;; can't accidentally depend on that.
+    (Files/setAttribute (->path path) "unix:mode" (Integer/valueOf (bit-and (int mode) 07777)) no-follow)
+    nil)
+
+  (set-mtime! [_ path mtime-ms]
+    (Files/setAttribute (->path path) "lastModifiedTime"
+                         (java.nio.file.attribute.FileTime/fromMillis mtime-ms) no-follow)
+    nil)
+
+  (make-symlink! [_ path target]
+    (Files/createSymbolicLink (->path path) (->path target) no-attrs)
+    nil)
+
   (write-file! [_ path content durability]
     (write-string-durably! (->path path) content durability)
     nil)

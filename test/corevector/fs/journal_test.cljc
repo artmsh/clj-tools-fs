@@ -73,7 +73,7 @@
   (let [h (fake-host)
         plan [{:op :mkdir :path "a"} {:op :mkdir :path "a/b"} {:op :rm :path "c"}]]
     (journal/write-begin! h "/j" plan :fsync)
-    (is (= {:plan plan :completed-count 0 :done? false} (journal/journal-state h "/j")))
+    (is (= {:plan plan :completed-count 0 :done? false :prior-by-index {}} (journal/journal-state h "/j")))
     (journal/write-done! h "/j" 0 :fsync)
     (is (= 1 (:completed-count (journal/journal-state h "/j"))))
     (journal/write-done! h "/j" 1 :fsync)
@@ -82,6 +82,15 @@
     (is (false? (:done? (journal/journal-state h "/j"))))
     (journal/write-end! h "/j" :fsync)
     (is (true? (:done? (journal/journal-state h "/j"))))))
+
+(deftest journal-state-collects-prior-by-index-for-ops-that-carry-it
+  (let [h (fake-host)
+        plan [{:op :chmod :path "a" :mode 0644} {:op :mkdir :path "b"} {:op :utimes :path "a" :mtime-ms 123}]]
+    (journal/write-begin! h "/j" plan :fsync)
+    (journal/write-done! h "/j" 0 :fsync {:mode 0600})
+    (journal/write-done! h "/j" 1 :fsync) ; no prior: :mkdir doesn't carry one
+    (journal/write-done! h "/j" 2 :fsync {:mtime-ms 0})
+    (is (= {0 {:mode 0600} 2 {:mtime-ms 0}} (:prior-by-index (journal/journal-state h "/j"))))))
 
 ;; ---------------------------------------------------------------------
 ;; lock
