@@ -9,11 +9,13 @@
   Op map shape (frozen, art/corevector-fs#3): `{:op :pre :crash :recover
   & op-specific-keys}`.
 
-  - `:pre` — vector of precondition clauses `{:path :kind :provenance}`.
-    `:kind` in `#{:absent :present :file :dir :symlink :non-dir
-    :empty-dir}`. `:provenance` is `:stat` for every wave-1 clause — the
-    key exists now so wave 2 can add `:hash`-provenance clauses (backed by
-    `:verify :bytes`, charter decision 7) without changing this shape.
+  - `:pre` — vector of precondition clauses `{:path :kind :provenance}`,
+    plus `:hash` on a `:kind :hash` clause. `:kind` in `#{:absent :present
+    :file :dir :symlink :non-dir :empty-dir :hash}`. `:provenance` is
+    `:stat` for every wave-1 clause; `:hash`-provenance clauses (charter
+    decision 7, `:verify :bytes` — see `rm`) carry `:provenance :hash` and
+    an alg-tagged `:hash` string (`corevector.fs.hash/tag`) to compare
+    against.
   - `:crash` — always `:atomic`: every op here is either a single atomic
     syscall (mkdir/rename/unlink/rmdir/chmod/utimes/symlink) or a
     tmp-write + fsync + atomic-rename (write/copy) — see
@@ -110,13 +112,44 @@
    :recover :reconverge})
 
 (defn rm
-  "Op: remove file or symlink `path` (never a directory — see `rmdir`)."
-  [path]
-  {:op :rm
-   :path path
-   :pre [{:path path :kind :non-dir :provenance :stat}]
-   :crash :atomic
-   :recover :reconverge})
+  "Op: remove file or symlink `path` (never a directory — see `rmdir`).
+
+  `opts` (optional): `{:verify :bytes :hash \"blake3:<hex>\"}` —
+  art/corevector-fs#5, charter decision 7. Adds a `:kind :hash
+  :provenance :hash` clause to `:pre` requiring `path`'s content to still
+  hash to `hash` *at execution time* (freshly read, live — see
+  `corevector.fs/apply!`'s `live-clause-holds?`), not just at whatever
+  earlier moment (typically a `corevector.fs/with-attrs` dedupe scan)
+  decided `path` was a candidate for removal. This is what closes the
+  TOCTOU window a hash-justified rm would otherwise have: content can
+  change between \"I found a duplicate\" and \"I deleted it\". Without
+  `:verify`, `rm` only checks `path` still exists and isn't a dir, exactly
+  as wave 1.
+
+  `check` (zero-IO) can only judge a `:hash` clause against a snapshot
+  that was itself put through `with-attrs` — an un-enriched entry has no
+  `:hash` to compare, so the clause conservatively fails rather than
+  passing on missing data."
+  ([path] (rm path nil))
+  ([path {:keys [verify hash]}]
+   (when (and verify (not= verify :bytes))
+     (throw (ex-info "plan/rm: unsupported :verify" {:verify verify})))
+   (when (and verify (nil? hash))
+     (throw (ex-info "plan/rm: :verify :bytes requires :hash" {})))
+   {:op :rm
+    :path path
+    ;; :non-dir MUST stay first: fs/apply!'s run-remaining! walks :pre with
+    ;; `some`, left to right, short-circuiting at the first failing clause.
+    ;; A :hash clause is checked live by re-reading path's bytes
+    ;; (host/hash-file) with no lstat/dir check of its own — if the hash
+    ;; clause ever ran before :non-dir, an rm targeting a directory would
+    ;; hit a raw IOException ("Is a directory") instead of a clean
+    ;; :aborted. Keeping :non-dir first means a directory target always
+    ;; fails there and the hash clause is never reached.
+    :pre (cond-> [{:path path :kind :non-dir :provenance :stat}]
+           verify (conj {:path path :kind :hash :provenance :hash :hash hash}))
+    :crash :atomic
+    :recover :reconverge}))
 
 (defn rmdir
   "Op: remove empty directory `path`."
@@ -263,25 +296,35 @@
 
 (defn kind-satisfied?
   "Core precondition semantics: does `entry` (nil if absent) — plus, for
-  `:empty-dir` only, `no-children?` — satisfy `kind`? Shared by `check`
-  (snapshot-based, below) and `corevector.fs/apply!` (live-lstat-based):
-  the one place the actual precondition *meaning* is defined, so the two
-  can't drift apart."
-  [kind entry no-children?]
-  (case kind
-    :absent (nil? entry)
-    :present (some? entry)
-    :file (= :file (:type entry))
-    :dir (= :dir (:type entry))
-    :symlink (= :symlink (:type entry))
-    :non-dir (and (some? entry) (not= :dir (:type entry)))
-    :empty-dir (and (= :dir (:type entry)) no-children?)))
+  `:empty-dir` only, `no-children?`, and for `:hash` only, `expected-hash`
+  — satisfy `kind`? Shared by `check` (snapshot-based, below) and
+  `corevector.fs/apply!` (live-lstat-based): the one place the actual
+  precondition *meaning* is defined, so the two can't drift apart.
 
-(defn- clause-holds? [snap {:keys [path kind]}]
+  `:hash` compares `entry`'s own `:hash` field against `expected-hash` (an
+  alg-tagged string, `corevector.fs.hash/tag`) — absent entry, absent
+  `:hash` on the entry, or a mismatch all fail the clause. `entry` only
+  carries `:hash` when it came from a `corevector.fs/with-attrs`-enriched
+  snapshot (`check`) or was freshly computed live (`corevector.fs/apply!`
+  — see `live-clause-holds?`); this is what backs `:verify :bytes`
+  (`rm`, charter decision 7)."
+  ([kind entry no-children?] (kind-satisfied? kind entry no-children? nil))
+  ([kind entry no-children? expected-hash]
+   (case kind
+     :absent (nil? entry)
+     :present (some? entry)
+     :file (= :file (:type entry))
+     :dir (= :dir (:type entry))
+     :symlink (= :symlink (:type entry))
+     :non-dir (and (some? entry) (not= :dir (:type entry)))
+     :empty-dir (and (= :dir (:type entry)) no-children?)
+     :hash (and (some? expected-hash) (= expected-hash (:hash entry))))))
+
+(defn- clause-holds? [snap {:keys [path kind hash]}]
   (let [entry (get snap path)
         no-children? (or (not= kind :empty-dir)
                           (empty? (subseq snap >= (str path "/") < (str path "/￿"))))]
-    (kind-satisfied? kind entry no-children?)))
+    (kind-satisfied? kind entry no-children? hash)))
 
 (defn- fold-key [case-mode fold-fn path]
   (case case-mode

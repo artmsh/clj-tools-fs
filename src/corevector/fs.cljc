@@ -10,7 +10,8 @@
   `dry-run`, `select`) is pure data manipulation with zero IO of its own,
   which is what lets this whole namespace load and run unmodified on JVM
   Clojure, Babashka, and clz."
-  (:require [corevector.fs.host :as host]
+  (:require [corevector.fs.hash :as hash]
+            [corevector.fs.host :as host]
             [corevector.fs.journal :as journal]
             [corevector.fs.plan :as plan]
             [corevector.fs.selector :as selector]))
@@ -180,15 +181,24 @@
 
 (def ^:private durability-rank {:none 0 :fsync 1 :barrier 2})
 
-(defn- live-clause-holds? [h abs {:keys [path kind]}]
-  (let [entry (host/lstat h (abs path))
-        ;; only consult list-dir when the entry actually exists and is a
-        ;; dir — calling it on an absent/non-dir path throws host-side
-        ;; (e.g. NoSuchFileException) instead of failing the clause cleanly.
-        no-children? (or (not= kind :empty-dir)
-                          (not= :dir (:type entry))
-                          (empty? (host/list-dir h (abs path))))]
-    (plan/kind-satisfied? kind entry no-children?)))
+(defn- live-clause-holds? [h abs {:keys [path kind hash]}]
+  (if (= kind :hash)
+    ;; no lstat/list-dir here — a :hash clause is verified purely by
+    ;; re-reading path's bytes fresh (host/hash-file), never trusting a
+    ;; snapshot's stale :hash. corevector.fs.plan/rm's :verify :bytes is
+    ;; what constructs this clause; art/corevector-fs#5, decision 7.
+    (let [{:keys [alg]} (hash/parse-tag hash)]
+      (when (nil? alg)
+        (throw (ex-info "fs/apply!: malformed :hash provenance clause" {:hash hash})))
+      (= hash (host/hash-file h (abs path) alg)))
+    (let [entry (host/lstat h (abs path))
+          ;; only consult list-dir when the entry actually exists and is a
+          ;; dir — calling it on an absent/non-dir path throws host-side
+          ;; (e.g. NoSuchFileException) instead of failing the clause cleanly.
+          no-children? (or (not= kind :empty-dir)
+                            (not= :dir (:type entry))
+                            (empty? (host/list-dir h (abs path))))]
+      (plan/kind-satisfied? kind entry no-children?))))
 
 (defn- execute-op!
   "`journal-path`/`idx` are only used by `:rm`: when journaling

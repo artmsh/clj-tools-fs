@@ -111,6 +111,37 @@
   (is (not (:ok? (plan/check snap0 [(plan/symlink "d" "x")])))) ; :path must be absent
   (is (not (:ok? (plan/check snap0 [(plan/symlink "nope/link" "x")]))))) ; parent must exist
 
+;; ---------------------------------------------------------------------
+;; rm :verify :bytes / :hash-provenance clauses (art/corevector-fs#5,
+;; slice 3/3 of hash attrs, charter decision 7)
+
+(deftest rm-verify-bytes-adds-a-hash-provenance-clause
+  (let [op (plan/rm "d/f.txt" {:verify :bytes :hash "blake3:abc123"})]
+    (is (= [{:path "d/f.txt" :kind :non-dir :provenance :stat}
+            {:path "d/f.txt" :kind :hash :provenance :hash :hash "blake3:abc123"}]
+           (:pre op)))))
+
+(deftest rm-without-verify-has-only-the-stat-clause
+  (is (= [{:path "a" :kind :non-dir :provenance :stat}] (:pre (plan/rm "a")))))
+
+(deftest rm-rejects-unsupported-verify
+  (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
+               (plan/rm "a" {:verify :checksum :hash "blake3:abc"}))))
+
+(deftest rm-verify-bytes-requires-hash
+  (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
+               (plan/rm "a" {:verify :bytes}))))
+
+(deftest check-hash-clause-holds-only-when-snapshot-entry-carries-a-matching-hash
+  (let [snap-with-hash (assoc-in snap0 ["d/f.txt" :hash] "blake3:abc123")
+        matching (plan/rm "d/f.txt" {:verify :bytes :hash "blake3:abc123"})
+        mismatched (plan/rm "d/f.txt" {:verify :bytes :hash "blake3:different"})]
+    (is (:ok? (plan/check snap-with-hash [matching])))
+    (is (not (:ok? (plan/check snap-with-hash [mismatched]))))
+    ;; conservative: an un-enriched snapshot entry has no :hash to compare
+    ;; against at all, so the clause fails rather than vacuously passing.
+    (is (not (:ok? (plan/check snap0 [matching]))))))
+
 (deftest fuse-collapses-a-two-hop-mv-chain
   (let [fused (plan/fuse [(plan/mv "d/f.txt" "d/g.txt") (plan/mv "d/g.txt" "d/h.txt")])]
     (is (= [(plan/mv "d/f.txt" "d/h.txt")] fused))))

@@ -651,3 +651,55 @@
           snap (fs/snapshot root {:host h})]
       (is (thrown? clojure.lang.ExceptionInfo
                    (fs/with-attrs snap {:host h :root root :alg :md5}))))))
+
+;; ---------------------------------------------------------------------
+;; rm :verify :bytes (art/corevector-fs#5, slice 3/3 of hash attrs)
+
+(deftest apply-rm-verify-bytes-succeeds-when-content-still-matches
+  (with-tmp-tree [root]
+    (spit (str root "/a.txt") "hello")
+    (let [h (jvm/host)
+          snap (fs/snapshot root {:host h})
+          enriched (fs/with-attrs snap {:host h :root root})
+          expected-hash (:hash (fs/get-entry enriched "a.txt"))
+          result (fs/apply! root [(plan/rm "a.txt" {:verify :bytes :hash expected-hash})] {:host h})]
+      (is (= :ok (:status result)))
+      (is (nil? (fs/get-entry (fs/snapshot root {:host h}) "a.txt"))))))
+
+(deftest apply-rm-verify-bytes-aborts-when-content-changed-since-the-hash-was-taken
+  ;; the actual TOCTOU scenario :verify :bytes exists for: a dedupe scan
+  ;; decided a.txt was safe to remove based on its hash, but the file's
+  ;; real bytes changed underneath that decision before the rm ran. Same
+  ;; length ("hello" -> "world") deliberately, same discipline as
+  ;; with-attrs's own cache-staleness test: proves the abort is driven by
+  ;; the hash clause actually being checked, not by some incidental
+  ;; size-sensitive path.
+  (with-tmp-tree [root]
+    (spit (str root "/a.txt") "hello")
+    (let [h (jvm/host)
+          snap (fs/snapshot root {:host h})
+          enriched (fs/with-attrs snap {:host h :root root})
+          stale-hash (:hash (fs/get-entry enriched "a.txt"))]
+      (spit (str root "/a.txt") "world") ; same size, different content — drift after the hash was taken
+      (let [result (fs/apply! root [(plan/rm "a.txt" {:verify :bytes :hash stale-hash})] {:host h})]
+        (is (= :aborted (:status result)))
+        (is (= :hash (get-in result [:failure :clause :kind])))
+        ;; never deleted — the whole point
+        (is (some? (fs/get-entry (fs/snapshot root {:host h}) "a.txt")))))))
+
+(deftest apply-rm-verify-bytes-rejects-malformed-hash-tag
+  (with-tmp-tree [root]
+    (spit (str root "/a.txt") "hello")
+    (let [h (jvm/host)]
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (fs/apply! root [(plan/rm "a.txt" {:verify :bytes :hash "not-a-tagged-hash"})]
+                              {:host h}))))))
+
+(deftest apply-rm-without-verify-does-not-hash-at-all
+  ;; plain rm (no :verify) never reads file content — only the existing
+  ;; :non-dir stat clause applies, exactly as wave 1.
+  (with-tmp-tree [root]
+    (spit (str root "/a.txt") "hello")
+    (let [h (jvm/host)
+          result (fs/apply! root [(plan/rm "a.txt")] {:host h})]
+      (is (= :ok (:status result))))))
