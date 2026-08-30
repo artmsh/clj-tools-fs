@@ -1,0 +1,350 @@
+(ns corevector.fs.plan
+  "Pure plan algebra: op constructors, canonical ordering, `check` (zero-IO
+  conflict scan), `resolve-conflicts`, and `simulate` (the oracle). No host
+  IO anywhere in this namespace — everything here operates on snapshot
+  values (sorted maps) and plan values (vectors of op maps), which makes it
+  runnable, unmodified, on JVM Clojure, Babashka, and clz alike.
+
+  Op map shape (frozen, art/corevector-fs#3): `{:op :pre :crash :recover
+  & op-specific-keys}`.
+
+  - `:pre` — vector of precondition clauses `{:path :kind :provenance}`.
+    `:kind` in `#{:absent :present :file :dir :symlink :non-dir
+    :empty-dir}`. `:provenance` is `:stat` for every wave-1 clause — the
+    key exists now so wave 2 can add `:hash`-provenance clauses (backed by
+    `:verify :bytes`, charter decision 7) without changing this shape.
+  - `:crash` — always `:atomic` in wave 1: every op here is either a single
+    atomic syscall (mkdir/rename/unlink/rmdir) or a tmp-write + fsync +
+    atomic-rename (write/copy) — see `corevector.fs.host`. Room for wave
+    2's trash-staged rm to use a different value without a shape change.
+  - `:recover` — always `:reconverge` in wave 1 (recovery = re-plan against
+    the same desired state, charter decision 4); there's no journal yet
+    (wave 2) to recover *from*, so this is a documented placeholder."
+  (:require [clojure.string :as str]))
+
+;; ---------------------------------------------------------------------
+;; portable helpers
+
+(defn- parent-path [path]
+  (let [i (str/last-index-of path \/)]
+    (if i (subs path 0 i) "")))
+
+(defn- path-depth [path] (count (filter #(= % \/) path)))
+
+(defn utf8-byte-length
+  "UTF-8 encoded byte length of `s`, computed without any host/Java
+  interop so it stays clz-safe. Iterates UTF-16 code units, so it slightly
+  overcounts astral (surrogate-pair) codepoints — acceptable here: this
+  feeds `simulate`'s synthetic `:size`, and the oracle only exercises
+  ASCII content (see `corevector.fs.oracle-runner`), where this is exact."
+  [^String s]
+  (reduce (fn [acc cp]
+            (+ acc (cond (< cp 0x80) 1 (< cp 0x800) 2 :else 3)))
+          0
+          (map int s)))
+
+;; ---------------------------------------------------------------------
+;; op constructors (pure; no !)
+
+(defn- parent-dir-clause [path]
+  (let [parent (parent-path path)]
+    (when (not= parent "")
+      [{:path parent :kind :dir :provenance :stat}])))
+
+(defn mkdir
+  "Op: create directory `path`. Parent (if not the snapshot root) must
+  already be a directory; `path` itself must be absent."
+  [path]
+  {:op :mkdir
+   :path path
+   :pre (into [{:path path :kind :absent :provenance :stat}] (parent-dir-clause path))
+   :crash :atomic
+   :recover :reconverge})
+
+(defn mv
+  "Op: rename `from` to `to` (files or whole directory subtrees — a
+  directory move is a single atomic host rename, and a prefix rewrite of
+  every descendant key in `simulate`/`check`'s snapshot algebra). No
+  replace: `to` must be absent."
+  [from to]
+  {:op :mv
+   :from from
+   :to to
+   :pre (into [{:path from :kind :present :provenance :stat}
+               {:path to :kind :absent :provenance :stat}]
+              (parent-dir-clause to))
+   :crash :atomic
+   :recover :reconverge})
+
+(defn copy
+  "Op: copy `from` to `to`. Wave 1 scope: `from` must be a file or symlink
+  (not a directory) — recursive directory copy is future work; no replace:
+  `to` must be absent."
+  [from to]
+  {:op :copy
+   :from from
+   :to to
+   :pre (into [{:path from :kind :non-dir :provenance :stat}
+               {:path to :kind :absent :provenance :stat}]
+              (parent-dir-clause to))
+   :crash :atomic
+   :recover :reconverge})
+
+(defn write
+  "Op: create `path` with string `content` (UTF-8). `path` must be absent."
+  [path content]
+  {:op :write
+   :path path
+   :content content
+   :size (utf8-byte-length content)
+   :pre (into [{:path path :kind :absent :provenance :stat}] (parent-dir-clause path))
+   :crash :atomic
+   :recover :reconverge})
+
+(defn rm
+  "Op: remove file or symlink `path` (never a directory — see `rmdir`)."
+  [path]
+  {:op :rm
+   :path path
+   :pre [{:path path :kind :non-dir :provenance :stat}]
+   :crash :atomic
+   :recover :reconverge})
+
+(defn rmdir
+  "Op: remove empty directory `path`."
+  [path]
+  {:op :rmdir
+   :path path
+   :pre [{:path path :kind :empty-dir :provenance :stat}]
+   :crash :atomic
+   :recover :reconverge})
+
+;; ---------------------------------------------------------------------
+;; canonical ordering
+
+(defn- primary-depth-path [op]
+  (case (:op op)
+    :mkdir (:path op)
+    (:rm :rmdir) (:path op)
+    nil))
+
+(defn- reassign [indexed-group sorted-group]
+  ;; indexed-group and sorted-group are both seqs of [orig-idx op]; returns
+  ;; {orig-idx -> op} placing sorted-group's ops back into indexed-group's
+  ;; original index slots, in sorted-group's order.
+  (into {} (map (fn [[orig-idx _] [_ new-op]] [orig-idx new-op]) indexed-group sorted-group)))
+
+(defn canonical-order
+  "Reorder `plan`: `:mkdir` ops among themselves depth-ascending (parents
+  before children), `:rm`/`:rmdir` ops among themselves depth-descending
+  (children before parents), everything else keeps its original relative
+  position. Both reorderings are stable (equal-depth ops keep their
+  original relative order) and every op stays in the slot it started in —
+  only the *order among a group's own ops* changes, so a non-mkdir/rm/rmdir
+  op never moves."
+  [plan]
+  (let [indexed (vec (map-indexed vector plan))
+        mkdirs (filter #(= :mkdir (:op (second %))) indexed)
+        removals (filter #(#{:rm :rmdir} (:op (second %))) indexed)
+        depth-of (comp path-depth primary-depth-path second)
+        sorted-mkdirs (sort-by depth-of mkdirs)
+        sorted-removals (sort-by depth-of (fn [a b] (compare b a)) removals)
+        slot->op (merge (reassign mkdirs sorted-mkdirs)
+                         (reassign removals sorted-removals))]
+    (mapv (fn [[idx op]] (get slot->op idx op)) indexed)))
+
+;; ---------------------------------------------------------------------
+;; pure snapshot algebra (shared by `check` and `simulate`)
+
+(defn- default-dir-entry []
+  {:type :dir :size 0 :mtime-ms 0 :mode 0755 :nlink 1 :ino -1 :dev -1})
+
+(defn- default-file-entry [size]
+  {:type :file :size size :mtime-ms 0 :mode 0644 :nlink 1 :ino -1 :dev -1})
+
+(defn- subtree-range
+  "All `[path entry]` pairs in `snap` equal to `prefix`, or lexically under
+  it (`prefix/...`)."
+  [snap prefix]
+  (concat (when-let [e (get snap prefix)] [[prefix e]])
+          (subseq snap >= (str prefix "/") < (str prefix "/￿"))))
+
+(defn- rewrite-prefix [path old-prefix new-prefix]
+  (if (= path old-prefix)
+    new-prefix
+    (str new-prefix (subs path (count old-prefix)))))
+
+(defn apply-op-to-snapshot
+  "Pure transform: `snap` as it would look after `op` succeeds. Total —
+  never throws — but only *correct* when `op`'s `:pre` already holds
+  against `snap`; callers that haven't checked that (i.e. everything but
+  `check` itself, which uses this to thread virtual state through an
+  unchecked plan) must run `check` first. Produced entries for new paths
+  carry real `:type`/`:size` (what the oracle actually compares) and inert
+  placeholder `:mtime-ms 0 :mode ... :nlink 1 :ino -1 :dev -1` — those
+  fields are host/timing-dependent and deliberately not simulated."
+  [snap op]
+  (case (:op op)
+    :mkdir (assoc snap (:path op) (default-dir-entry))
+    :rm (dissoc snap (:path op))
+    :rmdir (dissoc snap (:path op))
+    :write (assoc snap (:path op) (default-file-entry (:size op)))
+    :copy (if-let [src (get snap (:from op))]
+            (assoc snap (:to op) src)
+            snap)
+    :mv (let [{:keys [from to]} op
+              moved (seq (subtree-range snap from))]
+          (if moved
+            (as-> snap s
+              (reduce (fn [s [p _]] (dissoc s p)) s moved)
+              (reduce (fn [s [p e]] (assoc s (rewrite-prefix p from to) e)) s moved))
+            snap))))
+
+;; ---------------------------------------------------------------------
+;; check: zero-IO, complete conflict scan
+
+(defn kind-satisfied?
+  "Core precondition semantics: does `entry` (nil if absent) — plus, for
+  `:empty-dir` only, `no-children?` — satisfy `kind`? Shared by `check`
+  (snapshot-based, below) and `corevector.fs/apply!` (live-lstat-based):
+  the one place the actual precondition *meaning* is defined, so the two
+  can't drift apart."
+  [kind entry no-children?]
+  (case kind
+    :absent (nil? entry)
+    :present (some? entry)
+    :file (= :file (:type entry))
+    :dir (= :dir (:type entry))
+    :symlink (= :symlink (:type entry))
+    :non-dir (and (some? entry) (not= :dir (:type entry)))
+    :empty-dir (and (= :dir (:type entry)) no-children?)))
+
+(defn- clause-holds? [snap {:keys [path kind]}]
+  (let [entry (get snap path)
+        no-children? (or (not= kind :empty-dir)
+                          (empty? (subseq snap >= (str path "/") < (str path "/￿"))))]
+    (kind-satisfied? kind entry no-children?)))
+
+(defn- fold-key [case-mode fold-fn path]
+  (case case-mode
+    :sensitive path
+    (fold-fn path)))
+
+(defn- op-new-paths
+  "Paths this op would introduce as new sorted-map keys — the ones a
+  case-folded destination collision could hide (existing snapshot paths are
+  checked too, via `snap`'s own keys, in `check`)."
+  [op]
+  (case (:op op)
+    :mkdir [(:path op)]
+    :write [(:path op)]
+    :copy [(:to op)]
+    :mv [(:to op)]
+    []))
+
+(defn check
+  "Zero-IO, complete conflict scan of `plan` against `snap`. Threads a
+  virtual snapshot through the plan (canonical order) so every op sees the
+  effect of the ones before it, and — unlike a scan that stops at the first
+  problem — keeps going after a failed precondition (advancing virtual
+  state optimistically, as if it had succeeded) so a single call surfaces
+  every conflict in the plan, Stow-style.
+
+  `opts`: `{:case :sensitive|:ascii|:unicode :fold fold-fn}` — see
+  `corevector.fs.selector`'s `:case` docs; `:fold` is required for
+  `:unicode` (selector.cljc/plan.cljc stay host-free, so no fold fn is
+  built in).
+
+  Returns `{:ok? bool :conflicts [...]}`. Conflict shapes:
+  `{:conflict :precondition :op-index i :op op :clause c}` and
+  `{:conflict :case-collision :fold-key k :paths #{...}}`."
+  ([snap plan] (check snap plan {}))
+  ([snap plan {:keys [case-mode fold] :or {case-mode :sensitive} :as opts}]
+   (let [plan (canonical-order plan)
+         fold-fn (case case-mode
+                   :sensitive identity
+                   :ascii str/lower-case
+                   :unicode (or fold (throw (ex-info "check: :case :unicode requires :fold" {:opts opts}))))
+         [virtual-snap conflicts]
+         (reduce
+          (fn [[snap conflicts] [i op]]
+            (let [bad (remove #(clause-holds? snap %) (:pre op))
+                  conflicts (into conflicts
+                                  (map (fn [clause] {:conflict :precondition :op-index i :op op :clause clause}))
+                                  bad)]
+              [(apply-op-to-snapshot snap op) conflicts]))
+          [snap []]
+          (map-indexed vector plan))
+         new-paths (mapcat op-new-paths plan)
+         all-paths (concat (keys snap) new-paths)
+         collisions (->> all-paths
+                         (group-by #(fold-key case-mode fold-fn %))
+                         (filter (fn [[_ paths]] (< 1 (count (distinct paths)))))
+                         (map (fn [[k paths]] {:conflict :case-collision :fold-key k :paths (set paths)})))
+         collisions (if (= case-mode :sensitive) [] collisions)
+         conflicts (into conflicts collisions)]
+     {:ok? (empty? conflicts) :conflicts conflicts})))
+
+(defn resolve-conflicts
+  "Apply policy fns to `plan` given a `check` result, producing a revised
+  plan. Each policy fn is `(fn [plan conflict] plan')`, applied in order
+  over `conflicts`; unhandled conflicts (no policy touches them) leave
+  `plan` unchanged for that conflict. Wave 1 ships no built-in policies —
+  callers supply their own (e.g. drop the offending op, rename the
+  destination) — this is just the fold."
+  [plan conflicts policies]
+  (reduce (fn [plan conflict]
+            (reduce (fn [plan policy] (policy plan conflict)) plan policies))
+          plan
+          conflicts))
+
+;; ---------------------------------------------------------------------
+;; simulate: THE oracle
+
+(defn simulate
+  "`(snapshot, plan) -> snapshot'`. Pure, total on checked plans (see
+  `apply-op-to-snapshot`) — does not itself call `check`; callers are
+  expected to have (this mirrors `apply!`, which likewise trusts a prior
+  `check` and only re-validates preconditions live, per-op, at IO time)."
+  [snap plan]
+  (reduce apply-op-to-snapshot snap (canonical-order plan)))
+
+;; ---------------------------------------------------------------------
+;; dry-run: structured itemization (rsync `-ni`-style: one line, one verb,
+;; per op)
+
+(defn- itemize-op [op]
+  (case (:op op)
+    :mkdir {:op :mkdir :verb :create :path (:path op)}
+    :write {:op :write :verb :create :path (:path op)}
+    :copy {:op :copy :verb :create :from (:from op) :to (:to op)}
+    :mv {:op :mv :verb :rename :from (:from op) :to (:to op)}
+    :rm {:op :rm :verb :delete :path (:path op)}
+    :rmdir {:op :rmdir :verb :delete :path (:path op)}))
+
+(defn- itemize-line [{:keys [op verb path from to]}]
+  (let [flag (case verb :create "+" :delete "-" :rename "~")
+        kind (case op (:mkdir :rmdir) "d" "f")]
+    (case verb
+      :rename (str "~" kind " " from " -> " to)
+      (str flag kind " " (or path to)))))
+
+(defn dry-run
+  "rsync `-ni`-style preview: `check` `plan` against `snap`, then itemize
+  in canonical order. Returns `{:ok? bool :conflicts [...] :items [...]}`
+  where each item is `(itemize-op op)` plus `:line` (a human-readable
+  string) and, when that op has a conflict, `:conflicts [...]`."
+  ([snap plan] (dry-run snap plan {}))
+  ([snap plan opts]
+   (let [ordered (canonical-order plan)
+         {:keys [ok? conflicts]} (check snap ordered opts)
+         conflicts-by-index (group-by :op-index (filter #(= :precondition (:conflict %)) conflicts))]
+     {:ok? ok?
+      :conflicts conflicts
+      :items (into []
+                    (map-indexed
+                     (fn [i op]
+                       (let [item (itemize-op op)]
+                         (cond-> (assoc item :line (itemize-line item))
+                           (seq (conflicts-by-index i)) (assoc :conflicts (conflicts-by-index i))))))
+                    ordered)})))
