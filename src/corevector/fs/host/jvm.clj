@@ -26,6 +26,7 @@
 (set! *warn-on-reflection* true)
 
 (def ^:private no-follow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+(def ^:private follow (make-array LinkOption 0))
 (def ^:private no-attrs (make-array FileAttribute 0))
 (def ^:private no-copy-opts (make-array CopyOption 0))
 
@@ -130,6 +131,35 @@
   (rename! [_ from to]
     (Files/move (->path from) (->path to)
                 (into-array CopyOption [java.nio.file.StandardCopyOption/ATOMIC_MOVE]))
+    nil)
+
+  (chmod! [_ path mode]
+    ;; unmasked to the permission bits `lstat` already reports (attrs->entry
+    ;; reads the raw "unix:mode" int, type bits included) — the unix view's
+    ;; setter only interprets the permission bits anyway, but strip type
+    ;; bits explicitly so a caller passing lstat's own :mode straight back
+    ;; can't accidentally depend on that.
+    ;;
+    ;; `follow`, not `no-follow`, deliberately: there is no portable lchmod
+    ;; (see the Host protocol's `chmod!` docstring), so this always follows
+    ;; a symlink at `path` to its target, matching that documented
+    ;; contract. Passing NOFOLLOW_LINKS anyway would not buy never-follow
+    ;; semantics — it silently still follows through on macOS, but on
+    ;; Linux (which truly has no lchmod at all) it makes
+    ;; `Files/setAttribute` throw FileSystemException on any symlink path
+    ;; instead. (`follow` — an empty LinkOption array — rather than
+    ;; omitting the arg entirely: bb's sci interop can't resolve the
+    ;; 3-arg call against this varargs method.)
+    (Files/setAttribute (->path path) "unix:mode" (Integer/valueOf (bit-and (int mode) 07777)) follow)
+    nil)
+
+  (set-mtime! [_ path mtime-ms]
+    (Files/setAttribute (->path path) "lastModifiedTime"
+                         (java.nio.file.attribute.FileTime/fromMillis mtime-ms) no-follow)
+    nil)
+
+  (make-symlink! [_ path target]
+    (Files/createSymbolicLink (->path path) (->path target) no-attrs)
     nil)
 
   (write-file! [_ path content durability]

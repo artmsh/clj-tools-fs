@@ -23,7 +23,9 @@
 
   Record shapes, one per line, written in this order and never rewritten:
   `{:type :begin :plan [...canonical-ordered ops...]}` once, before any
-  op runs; `{:type :done :index i}` once per op, immediately after it
+  op runs; `{:type :done :index i}` (optionally `:prior {...}` — see
+  `write-done!`, needed to invert `:chmod`/`:utimes` since their `:plan`
+  entry only carries the new value) once per op, immediately after it
   succeeds — the fsync'd op-boundary record the format promises; `{:type
   :end}` once, only if every op in `:plan` completed. A journal with a
   `:begin` but no `:end` is exactly the signature of an interrupted
@@ -96,8 +98,16 @@
 (defn write-begin! [h path plan durability]
   (write-record! h path {:type :begin :plan plan} durability))
 
-(defn write-done! [h path index durability]
-  (write-record! h path {:type :done :index index} durability))
+(defn write-done!
+  "`prior` (optional): the pre-op live state `corevector.fs/undo-op!` needs
+  to invert ops whose journal `:plan` entry only carries the *new* value —
+  `:chmod`/`:utimes` (art/corevector-fs#5's metadata ops) — e.g. `{:mode
+  0644}`. Folded into the `:done` record as `:prior` when given; every
+  other op passes no `prior`, so its `:done` record is unchanged from
+  wave 1/the trash-rm slice. See `journal-state`'s `:prior-by-index`."
+  ([h path index durability] (write-done! h path index durability nil))
+  ([h path index durability prior]
+   (write-record! h path (cond-> {:type :done :index index} prior (assoc :prior prior)) durability)))
 
 (defn write-end! [h path durability]
   (write-record! h path {:type :end} durability))
@@ -112,25 +122,31 @@
 (defn journal-state
   "-> nil if `path` has no journal yet (or no `:begin` record — a crash
   between lock-acquire and the first append, see `reap-stale-lock!`), else
-  `{:plan [...] :completed-count n :done? bool}`. `completed-count` is
-  derived from the highest `:done :index` seen, not merely counted —
-  `write-done!` is only ever called sequentially by `apply!`/`recover!`'s
-  own loop, so a well-formed journal's `:done` indices are always the
-  contiguous prefix `0..n-1`; a journal that violates that (hand-edited,
-  written by something else, corrupted) throws `ex-info` rather than
-  handing `recover!` a wrong resume index to silently act on."
+  `{:plan [...] :completed-count n :done? bool :prior-by-index {i ->
+  prior}}`. `completed-count` is derived from the highest `:done :index`
+  seen, not merely counted — `write-done!` is only ever called
+  sequentially by `apply!`/`recover!`'s own loop, so a well-formed
+  journal's `:done` indices are always the contiguous prefix `0..n-1`; a
+  journal that violates that (hand-edited, written by something else,
+  corrupted) throws `ex-info` rather than handing `recover!` a wrong
+  resume index to silently act on. `:prior-by-index` collects every
+  `:done` record's `:prior` (see `write-done!`), keyed by `:index` — `{}`
+  when no `:done` record carried one; `corevector.fs/rollback!` reads it
+  to invert `:chmod`/`:utimes`."
   [h path]
   (let [records (read-records h path)
         begin (first (filter #(= :begin (:type %)) records))]
     (when begin
-      (let [done-indices (vec (sort (into #{} (comp (filter #(= :done (:type %))) (map :index)) records)))
+      (let [done-records (filter #(= :done (:type %)) records)
+            done-indices (vec (sort (into #{} (map :index) done-records)))
             n (count done-indices)]
         (when (not= done-indices (vec (range n)))
           (throw (ex-info "fs/recover!: journal :done indices aren't a contiguous 0..n-1 prefix"
                            {:journal path :done-indices done-indices})))
         {:plan (:plan begin)
          :completed-count n
-         :done? (boolean (some #(= :end (:type %)) records))}))))
+         :done? (boolean (some #(= :end (:type %)) records))
+         :prior-by-index (into {} (comp (filter :prior) (map (juxt :index :prior))) done-records)}))))
 
 ;; ---------------------------------------------------------------------
 ;; advisory lock

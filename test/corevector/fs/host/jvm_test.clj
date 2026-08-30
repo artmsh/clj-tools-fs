@@ -285,7 +285,7 @@
       :file (host/write-file! h (str root "/" path) (get file-content path) :fsync))))
 
 (defn- crashing-host
-  "Wraps real host `h`: the `(inc crash-at)`-th call to any of the six
+  "Wraps real host `h`: the `(inc crash-at)`-th call to any of the nine
   mutating primitives `apply!`'s `execute-op!` (and, for trash-staged
   `rm`, `journal/ensure-trash-dir!`) dispatches to throws instead of
   forwarding — simulating the process dying *before* that syscall runs.
@@ -312,6 +312,9 @@
        (rename! [_ f t] (maybe-crash!) (host/rename! h f t))
        (write-file! [_ p c d] (maybe-crash!) (host/write-file! h p c d))
        (copy-file! [_ f t d] (maybe-crash!) (host/copy-file! h f t d))
+       (chmod! [_ p m] (maybe-crash!) (host/chmod! h p m))
+       (set-mtime! [_ p t] (maybe-crash!) (host/set-mtime! h p t))
+       (make-symlink! [_ p t] (maybe-crash!) (host/make-symlink! h p t))
        (read-file [_ p] (host/read-file h p))
        (append-file! [_ p l d] (host/append-file! h p l d))
        (create-file! [_ p c] (host/create-file! h p c))
@@ -439,3 +442,119 @@
       (let [result (fs/recover! root {:host real :journal journal-path})]
         (is (= :ok (:status result)))
         (is (some? (fs/get-entry (fs/snapshot root {:host real}) "d")))))))
+
+;; --- metadata ops: chmod, utimes, symlink (art/corevector-fs#5) ---
+;;
+;; Not oracle-covered: og/project (corevector.fs.oracle-gen) deliberately
+;; drops :mode/:mtime-ms from its comparison view (real directory/file
+;; metadata is host/timing-dependent, per plan.cljc's apply-op-to-snapshot
+;; docstring), and the generator itself doesn't emit these ops yet — a
+;; separate change, not this slice. So these ops get direct lstat-level
+;; assertions here instead of riding recover-converges-after-crash-at-
+;; every-op-boundary's generative suite.
+
+(deftest apply-chmod-and-utimes-change-live-attrs
+  (with-tmp-tree [root]
+    (let [h (jvm/host)]
+      (fs/apply! root [(fs/write "a.txt" "hi")] {:host h})
+      (fs/apply! root [(fs/chmod "a.txt" 0600) (fs/utimes "a.txt" 12345000)] {:host h})
+      (let [entry (fs/get-entry (fs/snapshot root {:host h}) "a.txt")]
+        (is (= 0600 (bit-and (:mode entry) 07777)))
+        (is (= 12345000 (:mtime-ms entry)))))))
+
+(deftest apply-symlink-creates-with-verbatim-target-dangling-ok
+  (with-tmp-tree [root]
+    (let [h (jvm/host)
+          result (fs/apply! root [(fs/symlink "link" "nowhere/target")] {:host h})]
+      (is (= :ok (:status result)))
+      (let [entry (fs/get-entry (fs/snapshot root {:host h}) "link")]
+        (is (= :symlink (:type entry)))
+        (is (= "nowhere/target" (:target entry)))))))
+
+(deftest apply-utimes-never-follows-a-symlink
+  (with-tmp-tree [root]
+    (let [h (jvm/host)]
+      (fs/apply! root [(fs/write "real.txt" "hi") (fs/symlink "link" "real.txt")] {:host h})
+      (let [real-mtime-before (:mtime-ms (fs/get-entry (fs/snapshot root {:host h}) "real.txt"))]
+        (fs/apply! root [(fs/utimes "link" 999000)] {:host h})
+        (is (= 999000 (:mtime-ms (fs/get-entry (fs/snapshot root {:host h}) "link"))))
+        (is (= real-mtime-before (:mtime-ms (fs/get-entry (fs/snapshot root {:host h}) "real.txt"))))))))
+
+(deftest apply-chmod-follows-a-symlink-to-its-target
+  ;; documented platform ceiling, not a bug: see host.cljc's chmod! docstring
+  (with-tmp-tree [root]
+    (let [h (jvm/host)]
+      (fs/apply! root [(fs/write "real.txt" "hi") (fs/symlink "link" "real.txt")] {:host h})
+      (fs/apply! root [(fs/chmod "link" 0640)] {:host h})
+      (is (= 0640 (bit-and (:mode (fs/get-entry (fs/snapshot root {:host h}) "real.txt")) 07777))))))
+
+(deftest rollback-undoes-chmod-and-utimes-restoring-prior-values
+  (with-tmp-tree+journal [root journal-path]
+    (let [h (jvm/host)]
+      (fs/apply! root [(fs/write "a.txt" "hi")] {:host h})
+      (host/chmod! h (str root "/a.txt") 0644)
+      (let [prior-mtime (:mtime-ms (host/lstat h (str root "/a.txt")))]
+        (fs/apply! root [(fs/chmod "a.txt" 0600) (fs/utimes "a.txt" (+ prior-mtime 60000))]
+                   {:host h :journal journal-path})
+        (let [result (fs/rollback! root {:host h :journal journal-path})]
+          (is (= :ok (:status result)))
+          (let [entry (fs/get-entry (fs/snapshot root {:host h}) "a.txt")]
+            (is (= 0644 (bit-and (:mode entry) 07777)))
+            (is (= prior-mtime (:mtime-ms entry)))))))))
+
+(deftest rollback-undoes-symlink-by-removing-it
+  (with-tmp-tree+journal [root journal-path]
+    (let [h (jvm/host)]
+      (fs/apply! root [(fs/symlink "link" "target")] {:host h :journal journal-path})
+      (is (some? (fs/get-entry (fs/snapshot root {:host h}) "link")))
+      (let [result (fs/rollback! root {:host h :journal journal-path})]
+        (is (= :ok (:status result)))
+        (is (nil? (fs/get-entry (fs/snapshot root {:host h}) "link")))))))
+
+(deftest recover-converges-after-crash-at-every-metadata-op-boundary
+  (doseq [crash-at (range 3)]
+    (with-tmp-tree+journal [root journal-path]
+      (let [real (jvm/host)]
+        (fs/apply! root [(fs/write "a.txt" "hi")] {:host real})
+        (host/chmod! real (str root "/a.txt") 0644)
+        (let [prior-mode (bit-and (:mode (host/lstat real (str root "/a.txt"))) 07777)
+              prior-mtime (:mtime-ms (host/lstat real (str root "/a.txt")))
+              [ch _] (crashing-host real crash-at)
+              plan [(fs/chmod "a.txt" 0600) (fs/utimes "a.txt" 5000) (fs/symlink "link" "a.txt")]]
+          (is (thrown? Exception (fs/apply! root plan {:host ch :journal journal-path}))
+              (str "crash-at " crash-at))
+          (let [result (fs/recover! root {:host real :journal journal-path :lock-stale-ms 0})]
+            (is (= :ok (:status result)) (str "crash-at " crash-at " -> " result))
+            (let [entry (fs/get-entry (fs/snapshot root {:host real}) "a.txt")
+                  link (fs/get-entry (fs/snapshot root {:host real}) "link")]
+              (is (= 0600 (bit-and (:mode entry) 07777)) (str "crash-at " crash-at))
+              (is (= 5000 (:mtime-ms entry)) (str "crash-at " crash-at))
+              (is (= :symlink (:type link)) (str "crash-at " crash-at))
+              ;; rollback! after a recover!'d run must invert the ops
+              ;; wherever they actually completed (some pre-crash under
+              ;; `ch`, the rest post-crash under `recover!`) back to their
+              ;; true pre-plan state — proves `:prior` survives both paths.
+              (let [rb (fs/rollback! root {:host real :journal journal-path})]
+                (is (= :ok (:status rb)) (str "crash-at " crash-at " rollback -> " rb))
+                (let [entry' (fs/get-entry (fs/snapshot root {:host real}) "a.txt")
+                      link' (fs/get-entry (fs/snapshot root {:host real}) "link")]
+                  (is (= prior-mode (bit-and (:mode entry') 07777)) (str "crash-at " crash-at))
+                  (is (= prior-mtime (:mtime-ms entry')) (str "crash-at " crash-at))
+                  (is (nil? link') (str "crash-at " crash-at)))))))))))
+
+(deftest rollback-undoes-chmod-when-a-later-op-rmd-the-file-first
+  ;; undo runs in reverse: the :rm undo (restore from trash) must run
+  ;; before the :chmod undo touches the path, or the chmod undo would
+  ;; see an absent file and skip, leaving the restored file with the
+  ;; wrong (post-plan) mode instead of its true prior mode.
+  (with-tmp-tree+journal [root journal-path]
+    (let [h (jvm/host)]
+      (fs/apply! root [(fs/write "a.txt" "hi")] {:host h})
+      (host/chmod! h (str root "/a.txt") 0644)
+      (fs/apply! root [(fs/chmod "a.txt" 0600) (fs/rm "a.txt")] {:host h :journal journal-path})
+      (is (nil? (fs/get-entry (fs/snapshot root {:host h}) "a.txt")))
+      (let [result (fs/rollback! root {:host h :journal journal-path})]
+        (is (= :ok (:status result)))
+        (let [entry (fs/get-entry (fs/snapshot root {:host h}) "a.txt")]
+          (is (some? entry))
+          (is (= 0644 (bit-and (:mode entry) 07777))))))))

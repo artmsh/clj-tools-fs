@@ -77,6 +77,9 @@
 (def write plan/write)
 (def rm plan/rm)
 (def rmdir plan/rmdir)
+(def chmod plan/chmod)
+(def utimes plan/utimes)
+(def symlink plan/symlink)
 (def canonical-order plan/canonical-order)
 (def check plan/check)
 (def resolve-conflicts plan/resolve-conflicts)
@@ -127,7 +130,25 @@
     :rmdir (host/remove-dir! h (abs (:path op)))
     :write (host/write-file! h (abs (:path op)) (:content op) durability)
     :copy (host/copy-file! h (abs (:from op)) (abs (:to op)) durability)
-    :mv (host/rename! h (abs (:from op)) (abs (:to op)))))
+    :mv (host/rename! h (abs (:from op)) (abs (:to op)))
+    :chmod (host/chmod! h (abs (:path op)) (:mode op))
+    :utimes (host/set-mtime! h (abs (:path op)) (:mtime-ms op))
+    :symlink (host/make-symlink! h (abs (:path op)) (:target op))))
+
+(defn- prior-for-journal
+  "Live pre-op state to fold into this op's `:done` record (see
+  `journal/write-done!`) so `rollback!`'s `undo-op!` can invert it later —
+  needed only for ops whose journal `:plan` entry carries the *new* value,
+  not the old one: `:chmod`'s `:mode`, `:utimes`'s `:mtime-ms`. nil for
+  every other op (no read, no journal bloat) — `undo-op!` recovers those
+  from the plan/trash dir directly. An `lstat` here, before the mutating
+  syscall in `execute-op!`, doesn't change `:crash :atomic` (see
+  `corevector.fs.plan`'s docstring): it's a read, not a second mutation."
+  [h abs op]
+  (case (:op op)
+    :chmod {:mode (:mode (host/lstat h (abs (:path op))))}
+    :utimes {:mtime-ms (:mtime-ms (host/lstat h (abs (:path op))))}
+    nil))
 
 (defn- run-remaining!
   "Shared core loop for `apply!` and `recover!`. `plan` is already
@@ -153,9 +174,9 @@
         (if bad-clause
           {:status :aborted :completed completed :remaining (vec remaining)
            :failure {:op op :clause bad-clause}}
-          (do
+          (let [prior (when journal-path (prior-for-journal h abs op))]
             (execute-op! h abs op durability journal-path idx)
-            (when journal-path (journal/write-done! h journal-path idx durability))
+            (when journal-path (journal/write-done! h journal-path idx durability prior))
             (recur (rest remaining) (inc idx) (conj completed op))))))))
 
 (defn- validate-durability! [h durability]
@@ -192,7 +213,11 @@
   first. The lock and `:end` record are only written on this call's own
   `:ok`/`:aborted` return, never on an exception, so a real crash leaves
   both the lock and the journal exactly where `recover!` expects to find
-  them.
+  them. When journaled, `:chmod`/`:utimes` each cost one extra `lstat`
+  per op (before the mutating syscall) so their `:done` record can carry
+  the pre-op `:mode`/`:mtime-ms` as `:prior` — those ops' plan entries
+  only record the new value, so `rollback!` needs the old one captured
+  live rather than derivable from the plan.
 
   `opts`: `{:host host-impl :durability :none|:fsync|:barrier :journal
   path :lock-stale-ms n}`. `:durability` defaults to `:fsync`, applied to
@@ -280,7 +305,10 @@
   makes sense under trash-staging (`journal-path` non-nil, which
   `rollback!` always has — it requires `:journal`): rename the file back
   from `(journal/trash-file-path journal-path idx)`, restoring its exact
-  bytes without a copy.
+  bytes without a copy. `:chmod`/`:utimes` invert from `prior` (see
+  `prior-for-journal`/`journal/write-done!`) — the op itself only carries
+  the value it *set*, not what it overwrote. `:symlink`'s inverse is
+  creation-only in reverse: just remove it, same shape as `:write`'s.
 
   Every branch is guarded to be a no-op if its effect is already undone
   (checked live, the same live-vs-journal spirit as `apply!`'s own
@@ -289,8 +317,12 @@
   what makes a `rollback!` that's interrupted (crash, a genuinely failing
   op further down the undo sequence) safely retryable: already-undone
   steps are skipped rather than re-thrown against state that's no longer
-  there to touch."
-  [h abs journal-path idx op]
+  there to touch. `:chmod`/`:utimes` check *their own op's* value against
+  live state (not `prior`) for this: if the live value no longer matches
+  what the op set, either this step already undid it or something else
+  changed it since — either way, stamping `prior` back over it now would
+  be the wrong write."
+  [h abs journal-path idx op prior]
   (case (:op op)
     :mkdir (when (host/lstat h (abs (:path op))) (host/remove-dir! h (abs (:path op))))
     :rm (when (host/lstat h (journal/trash-file-path journal-path idx))
@@ -298,7 +330,15 @@
     :rmdir (when-not (host/lstat h (abs (:path op))) (host/make-dir! h (abs (:path op))))
     :write (when (host/lstat h (abs (:path op))) (host/remove-file! h (abs (:path op))))
     :copy (when (host/lstat h (abs (:to op))) (host/remove-file! h (abs (:to op))))
-    :mv (when (host/lstat h (abs (:to op))) (host/rename! h (abs (:to op)) (abs (:from op))))))
+    :mv (when (host/lstat h (abs (:to op))) (host/rename! h (abs (:to op)) (abs (:from op))))
+    :chmod (when (and (:mode prior)
+                       (= (bit-and (:mode op) 07777)
+                          (bit-and (or (:mode (host/lstat h (abs (:path op)))) 0) 07777)))
+             (host/chmod! h (abs (:path op)) (:mode prior)))
+    :utimes (when (and (:mtime-ms prior)
+                        (= (:mtime-ms op) (:mtime-ms (host/lstat h (abs (:path op))))))
+              (host/set-mtime! h (abs (:path op)) (:mtime-ms prior)))
+    :symlink (when (host/lstat h (abs (:path op))) (host/remove-file! h (abs (:path op))))))
 
 (defn rollback!
   "Undo a journaled `apply!`/`recover!` at `(:journal opts)`, in reverse
@@ -330,12 +370,12 @@
         state (journal/journal-state h journal-path)]
     (if (nil? state)
       {:status :nothing-to-rollback}
-      (let [{:keys [plan completed-count]} state
+      (let [{:keys [plan completed-count prior-by-index]} state
             abs (fn [p] (str root "/" p))
             done-ops (vec (take completed-count plan))
             undo-order (reverse (map-indexed vector done-ops))]
         (journal/acquire-lock! h journal-path stale-ms)
-        (doseq [[idx op] undo-order] (undo-op! h abs journal-path idx op))
+        (doseq [[idx op] undo-order] (undo-op! h abs journal-path idx op (get prior-by-index idx)))
         (journal/truncate! h journal-path)
         (journal/release-lock! h journal-path)
         {:status :ok :undone (mapv second undo-order)}))))
