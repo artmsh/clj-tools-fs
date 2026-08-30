@@ -35,7 +35,10 @@
 ;; ---------------------------------------------------------------------
 ;; portable helpers
 
-(defn- parent-path [path]
+(defn parent-path
+  "`path`'s parent, or `\"\"` at the snapshot root. Public: also used by
+  `corevector.fs.editor`'s `rewrite-names` (art/corevector-fs#6)."
+  [path]
   (let [i (str/last-index-of path \/)]
     (if i (subs path 0 i) "")))
 
@@ -239,7 +242,14 @@
 (defn- default-dir-entry []
   {:type :dir :size 0 :mtime-ms 0 :mode 0755 :nlink 1 :ino -1 :dev -1})
 
-(defn- default-file-entry [size]
+(defn default-file-entry
+  "Placeholder `:file` entry shape for a `size`-byte file with no real
+  stat data (`:mtime-ms 0`, inert `:ino`/`:dev`) — what `simulate`
+  produces for a `write` op. Public so `corevector.fs.editor/write-content`
+  (art/corevector-fs#6) builds structurally identical entries: a desired
+  snapshot authored purely from value editors stays convergent with
+  `simulate ∘ plan-diff` with no special-casing needed."
+  [size]
   {:type :file :size size :mtime-ms 0 :mode 0644 :nlink 1 :ino -1 :dev -1})
 
 (defn- default-symlink-entry
@@ -250,14 +260,19 @@
   {:type :symlink :size (utf8-byte-length target) :mtime-ms 0 :mode 0777
    :nlink 1 :ino -1 :dev -1 :target target})
 
-(defn- subtree-range
+(defn subtree-range
   "All `[path entry]` pairs in `snap` equal to `prefix`, or lexically under
-  it (`prefix/...`)."
+  it (`prefix/...`). Public: shared with `corevector.fs.editor/move`
+  (art/corevector-fs#6), which needs the same subtree-carrying rewrite
+  this namespace's own `:mv` case (below) uses."
   [snap prefix]
   (concat (when-let [e (get snap prefix)] [[prefix e]])
           (subseq snap >= (str prefix "/") < (str prefix "/￿"))))
 
-(defn- rewrite-prefix [path old-prefix new-prefix]
+(defn rewrite-prefix
+  "`path`, with its `old-prefix` lexical prefix replaced by `new-prefix`.
+  Public: see `subtree-range` above."
+  [path old-prefix new-prefix]
   (if (= path old-prefix)
     new-prefix
     (str new-prefix (subs path (count old-prefix)))))
