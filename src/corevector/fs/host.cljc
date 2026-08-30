@@ -135,4 +135,14 @@
     host))` — art/corevector-fs#5, charter decision 7. Always reads the
     file's real bytes fresh; any memoization by `(alg, dev, inode, size,
     mtime)` is `corevector.fs/with-attrs`'s job, not this method's — a
-    `Host` has no snapshot to key a cache against."))
+    `Host` has no snapshot to key a cache against.")
+
+  (hash-string [host s alg]
+    "Alg-tagged content-hash string, same tag format as `hash-file`, of
+    the UTF-8 bytes of in-memory string `s` — no filesystem IO at all.
+    `alg` must be one of `(:hash-algs (capabilities host))`, same
+    constraint as `hash-file`. This is `corevector.fs/merkle-hash`'s one
+    seam into the host-scoped digest primitive (art/corevector-fs#6,
+    slice 3): a directory's aggregate hash is computed by combining its
+    already-known children hashes into a canonical string and hashing
+    *that*, not by rereading any file's bytes a second time."))

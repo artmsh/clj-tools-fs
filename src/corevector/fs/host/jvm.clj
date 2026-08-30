@@ -224,6 +224,12 @@
                         :blake3 (digest/blake3-hex bytes)
                         :sha-256 (digest/sha256-hex bytes))))))
 
+  (hash-string [_ s alg]
+    (let [bytes (.getBytes ^String s "UTF-8")]
+      (hash/tag alg (case alg
+                      :blake3 (digest/blake3-hex bytes)
+                      :sha-256 (digest/sha256-hex bytes)))))
+
   (capabilities [_]
     ;; art/corevector-fs#4: verified on Babashka too, not just JVM Clojure
     ;; — same values, no bb-specific gap. bb's FileChannel/force and
