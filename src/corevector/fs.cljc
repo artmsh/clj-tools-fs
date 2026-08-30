@@ -16,6 +16,7 @@
             [corevector.fs.host :as host]
             [corevector.fs.journal :as journal]
             [corevector.fs.plan :as plan]
+            [corevector.fs.reconcile :as reconcile]
             [corevector.fs.selector :as selector]))
 
 ;; ---------------------------------------------------------------------
@@ -246,6 +247,14 @@
 (def plan-diff-warnings differ/warnings)
 
 ;; ---------------------------------------------------------------------
+;; reconcile (re-exported from corevector.fs.reconcile — art/corevector-fs#6,
+;; charter decision 9, slice 4): (src-snap, dst-snap, opts) -> plan, the
+;; two-tree mirror diff. See that namespace's docstring.
+
+(def reconcile reconcile/reconcile)
+(def reconcile-warnings reconcile/warnings)
+
+;; ---------------------------------------------------------------------
 ;; op constructors, plan interpreters (re-exported from corevector.fs.plan
 ;; — pure, zero-dep, live here too so `corevector.fs` alone is a complete
 ;; single-require surface per the charter's `ns corevector.fs`).
@@ -318,7 +327,9 @@
           (host/remove-file! h (abs (:path op))))
     :rmdir (host/remove-dir! h (abs (:path op)))
     :write (host/write-file! h (abs (:path op)) (:content op) durability)
-    :copy (host/copy-file! h (abs (:from op)) (abs (:to op)) durability)
+    ;; :external? (art/corevector-fs#6, fs/reconcile): :from is already an
+    ;; absolute path outside root entirely — abs would double-prefix it.
+    :copy (host/copy-file! h (if (:external? op) (:from op) (abs (:from op))) (abs (:to op)) durability)
     :mv (host/rename! h (abs (:from op)) (abs (:to op)))
     :chmod (host/chmod! h (abs (:path op)) (:mode op))
     :utimes (host/set-mtime! h (abs (:path op)) (:mtime-ms op))

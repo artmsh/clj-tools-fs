@@ -92,16 +92,40 @@
 (defn copy
   "Op: copy `from` to `to`. Wave 1 scope: `from` must be a file or symlink
   (not a directory) — recursive directory copy is future work; no replace:
-  `to` must be absent."
-  [from to]
-  {:op :copy
-   :from from
-   :to to
-   :pre (into [{:path from :kind :non-dir :provenance :stat}
-               {:path to :kind :absent :provenance :stat}]
-              (parent-dir-clause to))
-   :crash :atomic
-   :recover :reconverge})
+  `to` must be absent.
+
+  `opts` (optional, art/corevector-fs#6 slice 4): `{:external? true :size n
+  :hash h}`. `from` is normally root-relative, like every other path in a
+  plan — `fs/apply!`'s `abs` prefixes it with the same `root` as `to`. Set
+  `:external? true` when `from` is instead an *absolute* path outside that
+  root entirely (`fs/reconcile`'s only use: pulling a file's bytes from a
+  second tree's own root, which `fs/apply!`'s single-root model has no
+  other way to reach). `execute-op!` skips `abs` on `:from` when
+  `:external?`; `:pre` correspondingly drops the `from` `:non-dir` clause
+  (checking a live-`abs`'d `from` against the wrong tree would either miss
+  entirely or hit an unrelated path) — `:size` (required, from the source
+  side's own snapshot entry) stands in for what that clause would have
+  verified, and is also what `apply-op-to-snapshot` uses to synthesize
+  `to`'s simulated entry, since it has no snapshot to `get :from` out of.
+  `:hash`, if given, rides along for provenance/debugging only — nothing
+  here checks it live (contrast `rm`'s `:verify :bytes`, a real live
+  precondition)."
+  ([from to] (copy from to nil))
+  ([from to {:keys [external? size hash]}]
+   (when (and external? (nil? size))
+     (throw (ex-info "plan/copy: :external? true requires :size" {})))
+   (cond-> {:op :copy
+            :from from
+            :to to
+            :pre (into (if external?
+                         [{:path to :kind :absent :provenance :stat}]
+                         [{:path from :kind :non-dir :provenance :stat}
+                          {:path to :kind :absent :provenance :stat}])
+                       (parent-dir-clause to))
+            :crash :atomic
+            :recover :reconverge}
+     external? (assoc :external? true :size size)
+     (and external? hash) (assoc :hash hash))))
 
 (defn write
   "Op: create `path` with string `content` (UTF-8). `path` must be absent."
@@ -237,6 +261,45 @@
     (mapv (fn [[idx op]] (get slot->op idx op)) indexed)))
 
 ;; ---------------------------------------------------------------------
+;; implied parent mkdirs — shared by `corevector.fs.differ/plan-diff` and
+;; `corevector.fs.reconcile/reconcile` (art/corevector-fs#6): both diff
+;; algorithms can emit a create-ish op targeting a path whose parent isn't
+;; independently known to exist yet (charter design example 6:
+;; bulk-restructure moves/creates into a not-yet-existing parent), so both
+;; need the same "walk every create op's ancestor chain, mkdir whatever
+;; isn't already a directory or already mkdir'd in this same plan" pass.
+
+(defn ancestor-chain
+  "`path`'s ancestors, nearest first, stopping before the snapshot root
+  (`\"\"`)."
+  [path]
+  (->> path (iterate parent-path) rest (take-while #(not= % ""))))
+
+(defn op-target
+  "The single path `op` would newly create, or nil for an op that doesn't
+  (`:rm`/`:rmdir`/`:chmod`/`:utimes` create nothing; `:copy`'s target is
+  `:to`, same as `:write`/`:symlink`)."
+  [op]
+  (case (:op op)
+    (:mv :copy) (:to op)
+    (:write :symlink :mkdir) (:path op)
+    nil))
+
+(defn implied-mkdirs
+  "Every ancestor of every create-ish op's target in `ops` that isn't
+  already a directory in `old` (a snapshot) and isn't already `mkdir`'d by
+  `ops` itself — as a vector of `mkdir` ops, unordered (callers run this
+  through `canonical-order` regardless)."
+  [ops old]
+  (let [targets (into (sorted-set) (keep op-target) ops)
+        ;; eager 2-arg mapcat, not the 1-arg transducer form: clz's
+        ;; mapcat builtin only supports (mapcat f coll), not (mapcat f).
+        needed (into (sorted-set) (mapcat ancestor-chain targets))
+        already-dir? (fn [p] (= :dir (:type (get old p))))
+        already-mkdir (into #{} (comp (filter #(= :mkdir (:op %))) (map :path)) ops)]
+    (mapv mkdir (remove #(or (already-dir? %) (contains? already-mkdir %)) needed))))
+
+;; ---------------------------------------------------------------------
 ;; pure snapshot algebra (shared by `check` and `simulate`)
 
 (defn- default-dir-entry []
@@ -292,9 +355,14 @@
     :rm (dissoc snap (:path op))
     :rmdir (dissoc snap (:path op))
     :write (assoc snap (:path op) (default-file-entry (:size op)))
-    :copy (if-let [src (get snap (:from op))]
-            (assoc snap (:to op) src)
-            snap)
+    :copy (if (:external? op)
+            ;; from names a path outside snap's own tree entirely (see
+            ;; plan/copy) — nothing to `get`; :size on the op is what
+            ;; stands in for the source entry's own.
+            (assoc snap (:to op) (default-file-entry (:size op)))
+            (if-let [src (get snap (:from op))]
+              (assoc snap (:to op) src)
+              snap))
     :mv (let [{:keys [from to]} op
               moved (seq (subtree-range snap from))]
           (if moved

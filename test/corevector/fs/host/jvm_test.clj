@@ -64,6 +64,40 @@
         (is (= 11 (:size (fs/get-entry snap "sub2/a.txt"))))
         (is (= 11 (:size (fs/get-entry snap "sub2/b.txt"))))))))
 
+(deftest apply-external-copy-pulls-bytes-from-a-second-root
+  ;; fs/reconcile (art/corevector-fs#6 slice 4) is the only producer of
+  ;; :external? true :copy ops, but it's pure — nothing else in the suite
+  ;; drives that branch of execute-op! through a real Host. Cover the two
+  ;; live-only risks directly: the :from path must NOT be abs-prefixed
+  ;; against dst's root (it's already absolute, pointing at src's root),
+  ;; and live-clause-holds? must not stat :from at all (plan/copy's
+  ;; :external? form omits the :non-dir precondition on purpose, since
+  ;; checking it against dst's tree would be meaningless).
+  (with-tmp-tree [src]
+    (with-tmp-tree [dst]
+      (let [h (jvm/host)
+            opts {:host h}]
+        (spit (str src "/a.txt") "hello world")
+        (let [result (fs/apply! dst [(fs/copy (str src "/a.txt") "a.txt" {:external? true :size 11})] opts)]
+          (is (= :ok (:status result)))
+          (is (= "hello world" (slurp (str dst "/a.txt")))))))))
+
+(deftest apply-external-copy-modify-pairing-rm-then-external-copy
+  ;; the ordering-hazard fix's actual live dependency: copy-file! throws
+  ;; if `to` already exists, so an rm-then-external-copy modify pairing at
+  ;; the same path only converges if the rm truly executes first.
+  (with-tmp-tree [src]
+    (with-tmp-tree [dst]
+      (let [h (jvm/host)
+            opts {:host h}]
+        (spit (str src "/a.txt") "new content")
+        (spit (str dst "/a.txt") "old")
+        (let [result (fs/apply! dst [(fs/rm "a.txt")
+                                      (fs/copy (str src "/a.txt") "a.txt" {:external? true :size 11})]
+                                 opts)]
+          (is (= :ok (:status result)))
+          (is (= "new content" (slurp (str dst "/a.txt")))))))))
+
 (deftest apply-drift-aborts-at-the-offending-op
   (with-tmp-tree [root]
     (let [h (jvm/host)
