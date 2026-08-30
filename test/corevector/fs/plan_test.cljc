@@ -111,6 +111,68 @@
   (is (not (:ok? (plan/check snap0 [(plan/symlink "d" "x")])))) ; :path must be absent
   (is (not (:ok? (plan/check snap0 [(plan/symlink "nope/link" "x")]))))) ; parent must exist
 
+(deftest fuse-collapses-a-two-hop-mv-chain
+  (let [fused (plan/fuse [(plan/mv "d/f.txt" "d/g.txt") (plan/mv "d/g.txt" "d/h.txt")])]
+    (is (= [(plan/mv "d/f.txt" "d/h.txt")] fused))))
+
+(deftest fuse-collapses-a-three-hop-mv-chain
+  (let [fused (plan/fuse [(plan/mv "a" "b") (plan/mv "b" "c") (plan/mv "c" "d")])]
+    (is (= [(plan/mv "a" "d")] fused))))
+
+(deftest fuse-fuses-across-an-unrelated-op-in-between
+  ;; the fused op takes op-i's earliest slot; the commuted between-op
+  ;; shifts to right after it — either order is simulate-equivalent here
+  ;; (mkdir "elsewhere" shares no subtree with d/f.txt, d/g.txt, d/h.txt),
+  ;; this pins down which one `fuse` actually produces.
+  (let [fused (plan/fuse [(plan/mv "d/f.txt" "d/g.txt") (plan/mkdir "elsewhere")
+                           (plan/mv "d/g.txt" "d/h.txt")])]
+    (is (= [(plan/mv "d/f.txt" "d/h.txt") (plan/mkdir "elsewhere")] fused))))
+
+(deftest fuse-does-not-fuse-across-an-op-touching-the-intermediate-path
+  ;; something between the two mv's writes under "d/g.txt" — collapsing
+  ;; past it would silently drop that write's dependency on g.txt existing.
+  (let [ops [(plan/mv "d/f.txt" "d/g.txt") (plan/chmod "d/g.txt" 0600) (plan/mv "d/g.txt" "d/h.txt")]]
+    (is (= ops (plan/fuse ops)))))
+
+(deftest fuse-does-not-fuse-across-an-op-touching-the-final-destination
+  (let [ops [(plan/mv "d/f.txt" "d/g.txt") (plan/mkdir "d/h.txt") (plan/mv "d/g.txt" "d/h.txt/nope")]]
+    (is (= ops (plan/fuse ops)))))
+
+(deftest fuse-drops-a-round-trip-mv-chain-entirely
+  (let [fused (plan/fuse [(plan/mv "d/f.txt" "tmp") (plan/mv "tmp" "d/f.txt")])]
+    (is (= [] fused))))
+
+(deftest fuse-eliminates-a-redundant-duplicate-mkdir
+  (let [fused (plan/fuse [(plan/mkdir "x") (plan/write "x/a.txt" "hi") (plan/mkdir "x")])]
+    (is (= [(plan/mkdir "x") (plan/write "x/a.txt" "hi")] fused))))
+
+(deftest fuse-keeps-a-mkdir-that-follows-a-removal-of-the-same-path
+  (let [ops [(plan/mkdir "x") (plan/rmdir "x") (plan/mkdir "x")]]
+    (is (= ops (plan/fuse ops)))))
+
+(deftest fuse-never-collapses-two-writes-to-the-same-path
+  ;; charter decision 6: two writes to one path is a conflict, never
+  ;; last-wins — fuse must leave both in place for `check` to catch.
+  (let [ops [(plan/write "new.txt" "a") (plan/write "new.txt" "b")]]
+    (is (= ops (plan/fuse ops)))
+    (is (not (:ok? (plan/check snap0 ops))))))
+
+(deftest fuse-never-collapses-two-copies-to-the-same-destination
+  (let [ops [(plan/copy "d/f.txt" "new.txt") (plan/copy "d/f.txt" "new.txt")]]
+    (is (= ops (plan/fuse ops)))
+    (is (not (:ok? (plan/check snap0 ops))))))
+
+(deftest fuse-on-empty-or-single-op-plan-is-a-no-op
+  (is (= [] (plan/fuse [])))
+  (let [op (plan/mkdir "x")]
+    (is (= [op] (plan/fuse [op])))))
+
+(deftest fuse-is-equivalent-to-the-unfused-plan-under-simulate
+  (doseq [ops [[(plan/mv "d/f.txt" "d/g.txt") (plan/mv "d/g.txt" "d/h.txt")]
+               [(plan/mkdir "x") (plan/mkdir "y") (plan/mkdir "x")]
+               [(plan/mv "d/f.txt" "tmp") (plan/mv "tmp" "d/f.txt")]]]
+    (is (= (plan/simulate snap0 ops) (plan/simulate snap0 (plan/fuse ops))) (str ops))))
+
 (deftest dry-run-itemizes-in-canonical-order-with-conflicts
   (let [{:keys [ok? items]} (plan/dry-run snap0 [(plan/mkdir "d") (plan/write "d/f.txt" "x")])]
     (is (not ok?))

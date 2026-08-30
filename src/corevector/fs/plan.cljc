@@ -1,9 +1,10 @@
 (ns corevector.fs.plan
-  "Pure plan algebra: op constructors, canonical ordering, `check` (zero-IO
-  conflict scan), `resolve-conflicts`, and `simulate` (the oracle). No host
-  IO anywhere in this namespace — everything here operates on snapshot
-  values (sorted maps) and plan values (vectors of op maps), which makes it
-  runnable, unmodified, on JVM Clojure, Babashka, and clz alike.
+  "Pure plan algebra: op constructors, canonical ordering, `fuse` (plan
+  simplification), `check` (zero-IO conflict scan), `resolve-conflicts`,
+  and `simulate` (the oracle). No host IO anywhere in this namespace —
+  everything here operates on snapshot values (sorted maps) and plan
+  values (vectors of op maps), which makes it runnable, unmodified, on
+  JVM Clojure, Babashka, and clz alike.
 
   Op map shape (frozen, art/corevector-fs#3): `{:op :pre :crash :recover
   & op-specific-keys}`.
@@ -366,6 +367,145 @@
   `check` and only re-validates preconditions live, per-op, at IO time)."
   [snap plan]
   (reduce apply-op-to-snapshot snap (canonical-order plan)))
+
+;; ---------------------------------------------------------------------
+;; fuse: pure plan-simplification pass (art/corevector-fs#5, part 4/4)
+;;
+;; Two independent rewrites, each applied to a fixed point (plan length
+;; strictly decreases on every successful rewrite — either two ops become
+;; one, or one op is dropped outright — so this always terminates):
+;;
+;; - mv-chain fusion (charter #1 decision 6): `mv a b` followed, anywhere
+;;   later, by `mv b c`, with nothing in between referencing `b`'s or
+;;   `c`'s subtree, collapses to a single `mv a c` — dropping `b`'s
+;;   precondition entirely, per the charter, rather than keeping it as an
+;;   intermediate clause. Safe because nothing between the two ops
+;;   references either subtree, so the second can be freely commuted
+;;   leftward past everything in between (disjoint-subtree ops commute
+;;   under `apply-op-to-snapshot`) to sit immediately after the first;
+;;   once adjacent, two `mv`'s prefix-rewrites (a->b then b->c) compose to
+;;   exactly one (a->c). The degenerate case `c = a` (a round trip) fuses
+;;   to *no* op at all rather than a self-contradictory `mv a a` (whose
+;;   own `:pre` would demand `a` both present and absent) — dropping both
+;;   is what `simulate` already computes for a round trip anyway.
+;; - redundant-mkdir elimination: a `mkdir X` that's a plain duplicate of
+;;   an earlier, still-standing `mkdir X` (nothing between removed or
+;;   moved `X` away) is dropped outright — `apply-op-to-snapshot`'s
+;;   `:mkdir` case is `assoc`, idempotent, so removing the duplicate
+;;   changes nothing about the resulting snapshot at any point in the
+;;   plan.
+;;
+;; Deliberately does NOT touch `:write`/`:copy`: two ops that create the
+;; same path with (potentially) different content are a real conflict,
+;; not a redundancy — `check`'s ordinary precondition semantics already
+;; catch it (the second op's `:absent` clause fails against the first
+;; op's effect) — and fusion must never paper over that by silently
+;; keeping only the last one ("last-wins"), per charter decision 6.
+;; `fuse` doesn't call `check` itself (same contract as `simulate`) — a
+;; caller runs `check` on the fused plan same as any hand-written one.
+
+(defn- op-paths [op]
+  (case (:op op)
+    (:mv :copy) [(:from op) (:to op)]
+    (:mkdir :write :rm :rmdir :chmod :utimes :symlink) [(:path op)]))
+
+(defn- subtree-overlap?
+  "`p` and `q` name the same path, or one is a path-prefix ancestor of the
+  other — the condition under which two ops referencing them can't be
+  assumed independent (one could create, remove, or move what the other
+  depends on)."
+  [p q]
+  (or (= p q)
+      (str/starts-with? p (str q "/"))
+      (str/starts-with? q (str p "/"))))
+
+(defn- op-touches? [op path]
+  (some #(subtree-overlap? % path) (op-paths op)))
+
+(defn- find-fuse-partner
+  "Scanning `plan` forward from index `j0` (< `n`), the index of the first
+  `:mv` whose `:from` is `b` — provided nothing from `j0` up to it touches
+  `b`'s subtree first (which would sever the chain: `b` as `op-i` left it
+  is gone or changed before any later `mv` could pick it back up). nil if
+  no such index exists."
+  [plan j0 n b]
+  (loop [j j0]
+    (cond
+      (= j n) nil
+      (and (= :mv (:op (nth plan j))) (= b (:from (nth plan j)))) j
+      (op-touches? (nth plan j) b) nil
+      :else (recur (inc j)))))
+
+(defn- try-fuse-mv-chain
+  "One rewrite: find the first fusable `mv a b` / `mv b c` pair in `plan`
+  and return the plan with them collapsed (to `mv a c`, or dropped
+  outright if `c = a`), or nil if there is none. Two separate scans,
+  necessarily: `find-fuse-partner` only knows to check for ops touching
+  `b`'s subtree while it's still searching for `j` (since `c` isn't known
+  until `j` — the fusion partner — is found); the ops strictly between `i`
+  and `j` are then checked for touching `c`'s subtree too, only now
+  computable."
+  [plan]
+  (let [n (count plan)]
+    (loop [i 0]
+      (if (= i n)
+        nil
+        (let [op-i (nth plan i)]
+          (if (not= :mv (:op op-i))
+            (recur (inc i))
+            (let [a (:from op-i), b (:to op-i)
+                  j (find-fuse-partner plan (inc i) n b)]
+              (if (nil? j)
+                (recur (inc i))
+                (let [c (:to (nth plan j))
+                      between (subvec plan (inc i) j)]
+                  (if (some #(op-touches? % c) between)
+                    (recur (inc i))
+                    (vec (concat (subvec plan 0 i)
+                                  (when (not= c a) [(mv a c)])
+                                  between
+                                  (subvec plan (inc j) n)))))))))))))
+
+(defn- fuse-mv-chains [plan]
+  (loop [plan plan]
+    (if-let [plan' (try-fuse-mv-chain plan)]
+      (recur plan')
+      plan)))
+
+(defn- clears-mkdir-tracking?
+  "Does `op` remove or move `path` away, invalidating an earlier `mkdir
+  path` as still-standing?"
+  [op path]
+  (case (:op op)
+    (:rm :rmdir) (subtree-overlap? path (:path op))
+    :mv (or (subtree-overlap? path (:from op)) (subtree-overlap? path (:to op)))
+    false))
+
+(defn- eliminate-redundant-mkdirs [plan]
+  (loop [seen #{}, out [], remaining (seq plan)]
+    (if (empty? remaining)
+      out
+      (let [op (first remaining)
+            seen (into #{} (remove #(clears-mkdir-tracking? op %)) seen)]
+        (if (and (= :mkdir (:op op)) (contains? seen (:path op)))
+          (recur seen out (rest remaining))
+          (recur (cond-> seen (= :mkdir (:op op)) (conj (:path op)))
+                 (conj out op)
+                 (rest remaining)))))))
+
+(defn fuse
+  "Pure plan-simplification pass — see this section's namespace comment,
+  just above, for the two rewrites and why each is safe. Returns a plan,
+  possibly shorter than the input — a round-trip mv chain fuses down to no
+  op at all, so `(fuse plan)` can come back `[]` for a non-empty `plan`;
+  that's correct, not an error, `apply!` on `[]` is a well-defined no-op.
+  Run `check` on the result yourself, same as any hand-written plan."
+  [plan]
+  (loop [plan (vec plan)]
+    (let [plan' (eliminate-redundant-mkdirs (fuse-mv-chains plan))]
+      (if (= (count plan') (count plan))
+        plan'
+        (recur plan')))))
 
 ;; ---------------------------------------------------------------------
 ;; dry-run: structured itemization (rsync `-ni`-style: one line, one verb,
