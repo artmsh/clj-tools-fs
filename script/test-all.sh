@@ -31,6 +31,7 @@ clz_out=$(clz -L src -L test test \
   test/corevector/fs/plan_test.cljc \
   test/corevector/fs/editor_test.cljc \
   test/corevector/fs/differ_test.cljc \
+  test/corevector/fs/reconcile_test.cljc \
   test/corevector/fs/journal_test.cljc \
   test/corevector/fs/replay_test.cljc \
   test/corevector/fs/hash_test.cljc 2>&1) || fail=1

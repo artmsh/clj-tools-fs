@@ -188,30 +188,12 @@
           common))
 
 ;; ---------------------------------------------------------------------
-;; implied parent mkdirs (charter design example 6: fs/move into a
-;; not-yet-existing parent is allowed at the value-editor level; this is
-;; where the implied mkdir finally gets synthesized)
-
-(defn- ancestor-chain [path]
-  (->> path (iterate plan/parent-path) rest (take-while #(not= % ""))))
-
-(defn- op-target [op]
-  (case (:op op)
-    :mv (:to op)
-    (:write :symlink :mkdir) (:path op)
-    nil))
-
-(defn- implied-mkdirs [ops old]
-  (let [targets (into (sorted-set) (keep op-target) ops)
-        ;; eager 2-arg mapcat, not the 1-arg transducer form: clz's
-        ;; mapcat builtin only supports (mapcat f coll), not (mapcat f).
-        needed (into (sorted-set) (mapcat ancestor-chain targets))
-        already-dir? (fn [p] (= :dir (:type (get old p))))
-        already-mkdir (into #{} (comp (filter #(= :mkdir (:op %))) (map :path)) ops)]
-    (mapv plan/mkdir (remove #(or (already-dir? %) (contains? already-mkdir %)) needed))))
-
-;; ---------------------------------------------------------------------
 ;; public API
+;;
+;; implied parent mkdirs (charter design example 6: fs/move into a
+;; not-yet-existing parent is allowed at the value-editor level) are
+;; `plan/implied-mkdirs` — shared with `corevector.fs.reconcile`, see that
+;; fn's docstring.
 
 (defn plan-diff
   "`(old-snap, desired-snap) -> plan`. See namespace docstring for the
@@ -240,17 +222,21 @@
         {attr-ops :ops attr-warnings :warnings} (common-diff old-b desired-b common-b)
 
         base-ops (vec (concat ops1 ops2 del-ops create-ops attr-ops))
-        implied (implied-mkdirs base-ops old)
+        implied (plan/implied-mkdirs base-ops old)
         combined (into base-ops implied)
-        ;; canonical-order only reorders mkdirs among themselves (and
-        ;; rm/rmdir among themselves) — it never hoists a :mkdir op ahead
-        ;; of an :mv/:write/:symlink slot it wasn't already in. Every
-        ;; mkdir here (implied or an explicit create) must run before
-        ;; anything that could target a path under it, so they go first;
-        ;; canonical-order then fixes up depth order within that group.
+        ;; canonical-order only reorders :mkdir ops among themselves (and
+        ;; :rm/:rmdir among themselves) — it never hoists an op across a
+        ;; slot it wasn't already in. Every mkdir here (implied or an
+        ;; explicit create) must run before anything that could target a
+        ;; path under it, and every removal must run before a same-path
+        ;; create that follows it (a write-content overwrite is exactly
+        ;; `rm p` then `write p`) — so removals go first, then mkdirs,
+        ;; then everything else, *before* canonical-order sees the plan;
+        ;; canonical-order then fixes up depth order within each group.
+        removals (vec (filter #(#{:rm :rmdir} (:op %)) combined))
         mkdirs (vec (filter #(= :mkdir (:op %)) combined))
-        others (vec (remove #(= :mkdir (:op %)) combined))
-        fused (plan/fuse (plan/canonical-order (into mkdirs others)))
+        others (vec (remove #(#{:rm :rmdir :mkdir} (:op %)) combined))
+        fused (plan/fuse (plan/canonical-order (into removals (into mkdirs others))))
         all-warnings (vec (concat warnings2 create-warnings attr-warnings))]
     (vary-meta fused assoc ::warnings all-warnings)))
 

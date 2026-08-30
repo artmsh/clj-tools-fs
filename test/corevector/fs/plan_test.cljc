@@ -86,6 +86,31 @@
     (is (contains? s "d/f.txt"))
     (is (= (:size (get s "d/f.txt")) (:size (get s "d/f2.txt"))))))
 
+(deftest copy-external-drops-the-from-clause-and-carries-size
+  (let [op (plan/copy "/Volumes/src/notes/a.txt" "notes/a.txt" {:external? true :size 5 :hash "blake3:aaa"})]
+    (is (:external? op))
+    (is (= 5 (:size op)))
+    (is (= "blake3:aaa" (:hash op)))
+    ;; only :to's :absent clause (plus its parent-dir clause) — no :from
+    ;; clause at all, since :from isn't a path inside this plan's own root.
+    (is (= [{:path "notes/a.txt" :kind :absent :provenance :stat}
+            {:path "notes" :kind :dir :provenance :stat}]
+           (:pre op)))))
+
+(deftest copy-external-requires-size
+  (is (thrown? #?(:clj clojure.lang.ExceptionInfo :cljs js/Error)
+                (plan/copy "/abs/a.txt" "b.txt" {:external? true}))))
+
+(deftest copy-non-external-pre-unchanged
+  (is (= [{:path "a" :kind :non-dir :provenance :stat}
+          {:path "b" :kind :absent :provenance :stat}]
+         (:pre (plan/copy "a" "b")))))
+
+(deftest simulate-copy-external-synthesizes-entry-from-size
+  (let [s (plan/simulate snap0 [(plan/copy "/Volumes/src/notes/a.txt" "notes/a.txt" {:external? true :size 42})])]
+    (is (= {:type :file :size 42 :mtime-ms 0 :mode 0644 :nlink 1 :ino -1 :dev -1}
+           (get s "notes/a.txt")))))
+
 (deftest simulate-chmod-and-utimes-update-fields-in-place
   (let [s (plan/simulate snap0 [(plan/chmod "d/f.txt" 0600) (plan/utimes "d/f.txt" 999)])]
     (is (= 0600 (:mode (get s "d/f.txt"))))

@@ -51,6 +51,25 @@
     (is (= [(plan/rm "d/a.txt") (plan/write "d/a.txt" "new content")] plan))
     (is (converges? snap0 plan desired))))
 
+(deftest write-content-overwrite-survives-an-unrelated-deeper-removal
+  ;; Regression: plan/canonical-order sorts :rm/:rmdir ops depth-descending
+  ;; *within their own original index slots* — an unrelated removal deeper
+  ;; than this overwrite's own `rm d/a.txt` (here, `d/sub/b.txt`, dropped
+  ;; from `desired` alongside the overwrite) could previously land in an
+  ;; earlier removal slot than `rm d/a.txt`, pushing that rm past the
+  ;; `write d/a.txt` right after it in the assembled ops. plan-diff now
+  ;; pre-partitions removals -> mkdirs -> others before canonical-order
+  ;; ever sees the plan (same trick it already used for mkdirs), so every
+  ;; removal precedes every same-path create regardless of depth-sorting
+  ;; among an unrelated sibling.
+  (let [desired (-> snap0
+                     (editor/write-content "d/a.txt" "new content")
+                     (dissoc "d/sub/b.txt"))
+        plan (differ/plan-diff snap0 desired)]
+    (is (= [(plan/rm "d/sub/b.txt") (plan/rm "d/a.txt") (plan/write "d/a.txt" "new content")]
+           plan))
+    (is (converges? snap0 plan desired))))
+
 (deftest move-intent-onto-existing-parent-becomes-mv
   (let [desired (editor/move snap0 "d/a.txt" "e/a.txt")
         plan (differ/plan-diff snap0 desired)]
