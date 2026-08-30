@@ -133,6 +133,6 @@
     `\"blake3:<hex>\"`) of the regular file at `path`, or nil if nothing
     exists there. `alg` must be one of `(:hash-algs (capabilities
     host))` — art/corevector-fs#5, charter decision 7. Always reads the
-    file's real bytes fresh; any memoization by `(dev, inode, size,
+    file's real bytes fresh; any memoization by `(alg, dev, inode, size,
     mtime)` is `corevector.fs/with-attrs`'s job, not this method's — a
     `Host` has no snapshot to key a cache against."))
