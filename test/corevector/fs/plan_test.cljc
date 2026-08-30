@@ -1,0 +1,92 @@
+(ns corevector.fs.plan-test
+  (:require [clojure.test :refer [deftest is testing]]
+            [corevector.fs.plan :as plan]))
+
+(defn- dir-e [] {:type :dir :size 0 :mtime-ms 0 :mode 0755 :nlink 1 :ino 1 :dev 1})
+(defn- file-e [size] {:type :file :size size :mtime-ms 0 :mode 0644 :nlink 1 :ino 1 :dev 1})
+
+(def ^:private snap0
+  (sorted-map "d" (dir-e) "d/f.txt" (file-e 5)))
+
+(deftest op-constructors-shape
+  (doseq [op [(plan/mkdir "x") (plan/mv "a" "b") (plan/copy "a" "b")
+              (plan/write "a" "hi") (plan/rm "a") (plan/rmdir "a")]]
+    (is (= #{:op :pre :crash :recover} (set (keys (select-keys op [:op :pre :crash :recover])))))
+    (is (= :atomic (:crash op)))
+    (is (= :reconverge (:recover op)))
+    (is (vector? (:pre op)))
+    (is (every? #(= :stat (:provenance %)) (:pre op)))))
+
+(deftest canonical-order-mkdir-ascending
+  (let [ops [(plan/mkdir "a/b/c") (plan/mkdir "a") (plan/mkdir "a/b")]
+        ordered (plan/canonical-order ops)]
+    (is (= ["a" "a/b" "a/b/c"] (mapv :path ordered)))))
+
+(deftest canonical-order-removals-descending
+  (let [ops [(plan/rmdir "a") (plan/rm "a/b/c") (plan/rmdir "a/b")]
+        ordered (plan/canonical-order ops)]
+    (is (= ["a/b/c" "a/b" "a"] (mapv :path ordered)))))
+
+(deftest canonical-order-preserves-other-slots
+  (let [w (plan/write "z" "hi")
+        ops [(plan/mkdir "a/b") (plan/mkdir "a") w (plan/rmdir "y") (plan/rmdir "y/x")]
+        ordered (plan/canonical-order ops)]
+    ;; `w` never moves off its original slot (index 2), regardless of how
+    ;; the mkdir/rmdir groups around it get reordered.
+    (is (= w (nth ordered 2)))))
+
+(deftest check-precondition-conflicts
+  (let [{:keys [ok? conflicts]} (plan/check snap0 [(plan/mkdir "d") (plan/rm "missing")])]
+    (is (not ok?))
+    (is (= 2 (count conflicts)))
+    (is (every? #(= :precondition (:conflict %)) conflicts))))
+
+(deftest check-complete-scan-not-first-conflict-only
+  ;; both ops are independently invalid; check must surface both, not stop
+  ;; at the first.
+  (let [{:keys [conflicts]} (plan/check snap0 [(plan/rmdir "d") (plan/rm "d")])]
+    (is (= 2 (count conflicts)))))
+
+(deftest check-case-collision
+  (is (:ok? (plan/check (sorted-map) [(plan/mkdir "Foo") (plan/mkdir "foo")])))
+  (let [{:keys [ok? conflicts]} (plan/check (sorted-map) [(plan/mkdir "Foo") (plan/mkdir "foo")]
+                                             {:case-mode :ascii})]
+    (is (not ok?))
+    (is (some #(= :case-collision (:conflict %)) conflicts))))
+
+(deftest check-empty-dir-precondition
+  (is (not (:ok? (plan/check snap0 [(plan/rmdir "d")]))))
+  (is (:ok? (plan/check snap0 [(plan/rm "d/f.txt") (plan/rmdir "d")]))))
+
+(deftest check-mv-copy-reject-missing-destination-parent
+  ;; regression: mv/copy's :pre used to omit a parent-dir clause on `to`,
+  ;; so a destination under a nonexistent directory passed `check` and
+  ;; blew up as a raw host exception inside `apply!` instead of aborting.
+  (is (not (:ok? (plan/check snap0 [(plan/mv "d/f.txt" "nope/f.txt")]))))
+  (is (not (:ok? (plan/check snap0 [(plan/copy "d/f.txt" "nope/f.txt")]))))
+  (is (:ok? (plan/check snap0 [(plan/mv "d/f.txt" "f2.txt")]))))
+
+(deftest simulate-mkdir-write-rm
+  (let [s (plan/simulate snap0 [(plan/mkdir "d/sub") (plan/write "d/sub/g.txt" "hello") (plan/rm "d/f.txt")])]
+    (is (= :dir (:type (get s "d/sub"))))
+    (is (= 5 (:size (get s "d/sub/g.txt"))))
+    (is (not (contains? s "d/f.txt")))))
+
+(deftest simulate-mv-is-prefix-rewrite
+  (let [s (plan/simulate snap0 [(plan/mv "d" "d2")])]
+    (is (not (contains? s "d")))
+    (is (not (contains? s "d/f.txt")))
+    (is (contains? s "d2"))
+    (is (contains? s "d2/f.txt"))
+    (is (= (get snap0 "d/f.txt") (get s "d2/f.txt")))))
+
+(deftest simulate-copy-preserves-source
+  (let [s (plan/simulate snap0 [(plan/copy "d/f.txt" "d/f2.txt")])]
+    (is (contains? s "d/f.txt"))
+    (is (= (:size (get s "d/f.txt")) (:size (get s "d/f2.txt"))))))
+
+(deftest dry-run-itemizes-in-canonical-order-with-conflicts
+  (let [{:keys [ok? items]} (plan/dry-run snap0 [(plan/mkdir "d") (plan/write "d/f.txt" "x")])]
+    (is (not ok?))
+    (is (= 2 (count items)))
+    (is (some :conflicts items))))

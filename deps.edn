@@ -2,4 +2,12 @@
  :deps  {org.clojure/clojure {:mvn/version "1.12.0"}}
  :aliases
  {:test {:extra-paths ["test"]
-         :main-opts   ["-m" "corevector.fs.test-runner"]}}}
+         :main-opts   ["-m" "corevector.fs.test-runner"]}
+  ;; test.check is JVM-only (art/corevector-fs#3): kept out of :test so
+  ;; `bb test`'s shared test_runner.clj never has to load it. The portable
+  ;; corpus/fixed-seed replay (corevector.fs.replay-test) still runs under
+  ;; :test (and under clz) — it needs corevector.fs.oracle-gen, not
+  ;; test.check itself.
+  :oracle {:extra-paths ["test"]
+           :extra-deps  {org.clojure/test.check {:mvn/version "1.1.1"}}
+           :main-opts   ["-m" "corevector.fs.oracle-runner"]}}}

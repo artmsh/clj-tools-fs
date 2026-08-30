@@ -1,0 +1,162 @@
+(ns corevector.fs.host.jvm
+  "Reference `corevector.fs.host/Host` implementation on `java.nio.file`.
+
+  Runs on JVM Clojure and on Babashka unmodified — both are JVMs and both
+  expose the `java.nio.file` classes and the `\"unix:*\"` attribute view
+  used here. Plain `.clj`, not `.cljc`: clz's reader treats `:clj` reader-
+  conditional branches as its own (see `corevector.fs.host`'s docstring), so
+  any Java interop here would be *parsed* by clz and then fail to resolve at
+  runtime — keeping this out of the `.cljc` core and never `require`d from
+  it is what keeps clz's leg of the suite green.
+
+  Not to be confused with the `corevector.fs.host/Host` abstraction itself
+  being JVM-only forever: it's a protocol precisely so a future clz adapter
+  (blocked on new Zig builtins, art/corevector-fs#1 decision 13) can satisfy
+  it without touching this namespace."
+  (:require [clojure.string :as str])
+  (:import (java.io ByteArrayOutputStream)
+           (java.nio.file CopyOption
+                           Files
+                           LinkOption
+                           Path
+                           Paths
+                           StandardOpenOption)
+           (java.nio.file.attribute FileAttribute)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private no-follow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
+(def ^:private no-attrs (make-array FileAttribute 0))
+(def ^:private no-copy-opts (make-array CopyOption 0))
+
+(defn- ^Path ->path [s] (Paths/get s (make-array String 0)))
+
+(defn- attrs->type [^java.util.Map attrs]
+  (cond
+    (get attrs "isSymbolicLink") :symlink
+    (get attrs "isDirectory") :dir
+    (get attrs "isRegularFile") :file
+    :else :other))
+
+(defn- ^java.util.Map read-unix-attrs [^Path p]
+  (try
+    (Files/readAttributes p "unix:*" ^"[Ljava.nio.file.LinkOption;" no-follow)
+    (catch java.nio.file.NoSuchFileException _ nil)))
+
+(defn- attrs->entry [attrs]
+  (let [^java.nio.file.attribute.FileTime mtime (get attrs "lastModifiedTime")]
+    {:type (attrs->type attrs)
+     :size (long (get attrs "size"))
+     :mtime-ms (.toMillis mtime)
+     :mode (int (get attrs "mode"))
+     :nlink (int (get attrs "nlink"))
+     :ino (long (get attrs "ino"))
+     :dev (long (get attrs "dev"))}))
+
+;; durability -------------------------------------------------------------
+
+(defn- fsync-file! [^Path p]
+  (with-open [ch (Files/newByteChannel p (into-array StandardOpenOption [StandardOpenOption/WRITE]))]
+    (.force ^java.nio.channels.FileChannel ch true)))
+
+(defn- fsync-dir! [^Path dir]
+  ;; POSIX allows opening a directory read-only and fsync'ing it to persist
+  ;; the directory-entry changes (renames/creates/removals) inside it.
+  (try
+    (with-open [ch (java.nio.channels.FileChannel/open dir (into-array java.nio.file.OpenOption []))]
+      (.force ch true))
+    (catch java.io.IOException _
+      ;; Some platforms/filesystems reject opening a directory for read
+      ;; (e.g. certain overlay/exotic FSes) — :barrier best-effort degrades
+      ;; to file-level fsync there rather than throwing.
+      nil)))
+
+(defn- apply-durability! [^Path written-path durability]
+  (case durability
+    :none nil
+    :fsync (fsync-file! written-path)
+    :barrier (do (fsync-file! written-path)
+                 (fsync-dir! (.getParent written-path)))))
+
+(defn- tmp-sibling [^Path target]
+  (let [dir (.getParent target)
+        name (str (.getFileName target))]
+    (.resolve dir (str "." name ".corevector-fs-tmp." (System/nanoTime)))))
+
+(defn- write-bytes-durably! [^Path target ^bytes bytes durability]
+  (let [tmp (tmp-sibling target)]
+    (try
+      (with-open [ch (Files/newByteChannel tmp (into-array StandardOpenOption
+                                                             [StandardOpenOption/CREATE_NEW
+                                                              StandardOpenOption/WRITE]))]
+        (.write ^java.nio.channels.FileChannel ch (java.nio.ByteBuffer/wrap bytes)))
+      (apply-durability! tmp durability)
+      (Files/move tmp target no-copy-opts)
+      (catch Throwable t
+        (Files/deleteIfExists tmp)
+        (throw t)))))
+
+(defn- write-string-durably! [^Path target ^String content durability]
+  (write-bytes-durably! target (.getBytes content "UTF-8") durability))
+
+(defrecord JvmHost []
+  corevector.fs.host/Host
+
+  (lstat [_ path]
+    (some-> (read-unix-attrs (->path path)) attrs->entry))
+
+  (list-dir [_ path]
+    (with-open [ds (Files/newDirectoryStream (->path path))]
+      (mapv #(str (.getFileName ^Path %)) (seq ds))))
+
+  (realpath [_ path]
+    (str (.toRealPath (->path path) (make-array LinkOption 0))))
+
+  (read-link [_ path]
+    (str (Files/readSymbolicLink (->path path))))
+
+  (make-dir! [_ path]
+    (Files/createDirectory (->path path) no-attrs)
+    nil)
+
+  (remove-dir! [_ path]
+    (Files/delete (->path path))
+    nil)
+
+  (remove-file! [_ path]
+    (Files/delete (->path path))
+    nil)
+
+  (rename! [_ from to]
+    (Files/move (->path from) (->path to)
+                (into-array CopyOption [java.nio.file.StandardCopyOption/ATOMIC_MOVE]))
+    nil)
+
+  (write-file! [_ path content durability]
+    (write-string-durably! (->path path) content durability)
+    nil)
+
+  (copy-file! [_ from to durability]
+    (let [content (with-open [in (Files/newInputStream (->path from) (make-array java.nio.file.OpenOption 0))
+                               out (ByteArrayOutputStream.)]
+                    (.transferTo in out)
+                    (.toByteArray out))]
+      (write-bytes-durably! (->path to) content durability))
+    nil)
+
+  (capabilities [_]
+    ;; art/corevector-fs#4: verified on Babashka too, not just JVM Clojure
+    ;; — same values, no bb-specific gap. bb's FileChannel/force and
+    ;; java.nio.file class set match the JVM's exactly (it IS a JVM), so
+    ;; :durability-max stays :barrier rather than degrading to :fsync.
+    {:durability-max :barrier
+     :folding-tier :probe   ; case-fold behavior varies per mounted volume; must
+                             ; be probed (charter decision 12's :case :auto), not
+                             ; assumed from the host OS.
+     :watch-tier :poll      ; no native watch adapter yet (live! is post-wave-3).
+     :hash-algs #{}}))      ; content hashing lands in wave 2 (charter decision 7).
+
+(defn host
+  "The reference JVM `Host`. `(fs/snapshot path {:host (jvm/host)})`."
+  []
+  (->JvmHost))
