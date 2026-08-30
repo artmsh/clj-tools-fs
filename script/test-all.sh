@@ -21,14 +21,17 @@ bb test || fail=1
 echo
 echo "── clz ────────────────────────────────────"
 # Portable namespaces only — no corevector.fs.host.jvm-test (needs a real
-# JVM Host clz doesn't have yet, art/corevector-fs#1 decision 13) and no
-# oracle-runner (test.check is JVM-only). replay-test still runs here:
-# it needs corevector.fs.oracle-gen, not test.check itself.
+# JVM Host clz doesn't have yet, art/corevector-fs#1 decision 13), no
+# corevector.fs.host.digest-test (needs corevector.fs.host.digest, not
+# .cljc — clz's runtime has no int-array yet, see that ns's docstring),
+# and no oracle-runner (test.check is JVM-only). replay-test and
+# hash-test still run here: neither needs anything host-specific.
 clz_out=$(clz -L src -L test test \
   test/corevector/fs/selector_test.cljc \
   test/corevector/fs/plan_test.cljc \
   test/corevector/fs/journal_test.cljc \
-  test/corevector/fs/replay_test.cljc 2>&1) || fail=1
+  test/corevector/fs/replay_test.cljc \
+  test/corevector/fs/hash_test.cljc 2>&1) || fail=1
 echo "$clz_out" | tail -4
 if ! echo "$clz_out" | grep -Eq '^Ran [1-9][0-9]* tests\.$' ||
    ! echo "$clz_out" | grep -q ' 0 failures, 0 errors'; then
