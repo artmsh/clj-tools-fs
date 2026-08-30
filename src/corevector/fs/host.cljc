@@ -126,4 +126,13 @@
     reclaiming a dead one, which the age-based signal still catches.")
 
   (capabilities [host]
-    "This host's `corevector.fs/host-capabilities` map."))
+    "This host's `corevector.fs/host-capabilities` map.")
+
+  (hash-file [host path alg]
+    "Alg-tagged content-hash string (`corevector.fs.hash/tag`, e.g.
+    `\"blake3:<hex>\"`) of the regular file at `path`, or nil if nothing
+    exists there. `alg` must be one of `(:hash-algs (capabilities
+    host))` — art/corevector-fs#5, charter decision 7. Always reads the
+    file's real bytes fresh; any memoization by `(dev, inode, size,
+    mtime)` is `corevector.fs/with-attrs`'s job, not this method's — a
+    `Host` has no snapshot to key a cache against."))

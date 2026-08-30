@@ -5,7 +5,9 @@
   lives outside the portable `.cljc` core and its own test files."
   (:require [clojure.test :refer [deftest is testing]]
             [corevector.fs :as fs]
+            [corevector.fs.hash :as hash]
             [corevector.fs.host :as host]
+            [corevector.fs.host.digest :as digest]
             [corevector.fs.host.jvm :as jvm]
             [corevector.fs.journal :as journal]
             [corevector.fs.oracle-gen :as og]
@@ -558,3 +560,94 @@
         (let [entry (fs/get-entry (fs/snapshot root {:host h}) "a.txt")]
           (is (some? entry))
           (is (= 0644 (bit-and (:mode entry) 07777))))))))
+
+;; ---------------------------------------------------------------------
+;; with-attrs (art/corevector-fs#5, part 2/3 of hash attrs)
+
+(deftest with-attrs-hashes-files-only-matching-independently-computed-digests
+  (with-tmp-tree [root]
+    (spit (str root "/a.txt") "hello")
+    (.mkdir (java.io.File. root "d"))
+    (let [h (jvm/host)
+          snap (fs/snapshot root {:host h})
+          enriched (fs/with-attrs snap {:host h :root root})]
+      (is (= (hash/tag :blake3 (digest/blake3-hex (.getBytes "hello" "UTF-8")))
+             (:hash (fs/get-entry enriched "a.txt"))))
+      (is (not (contains? (fs/get-entry enriched "d") :hash))
+          "dirs are never hashed"))))
+
+(deftest with-attrs-sha-256-selectable
+  (with-tmp-tree [root]
+    (spit (str root "/a.txt") "hello")
+    (let [h (jvm/host)
+          snap (fs/snapshot root {:host h})
+          enriched (fs/with-attrs snap {:host h :root root :alg :sha-256})]
+      (is (= (hash/tag :sha-256 (digest/sha256-hex (.getBytes "hello" "UTF-8")))
+             (:hash (fs/get-entry enriched "a.txt")))))))
+
+(deftest with-attrs-hashes-every-file-across-many
+  ;; exercises the parallel-futures path (>1 file) end to end, not just
+  ;; that it doesn't throw — every file's hash must still be correct.
+  (with-tmp-tree [root]
+    (doseq [i (range 12)] (spit (str root "/f" i ".txt") (str "content-" i)))
+    (let [h (jvm/host)
+          snap (fs/snapshot root {:host h})
+          enriched (fs/with-attrs snap {:host h :root root})]
+      (doseq [i (range 12)]
+        (is (= (hash/tag :blake3 (digest/blake3-hex (.getBytes (str "content-" i) "UTF-8")))
+               (:hash (fs/get-entry enriched (str "f" i ".txt"))))
+            (str "file " i))))))
+
+(deftest with-attrs-cache-hits-skip-rehashing-even-after-content-changes-under-a-stale-mtime
+  ;; the memoization contract (decision 7) is keyed on (dev inode size
+  ;; mtime), not content — this proves the cache is actually consulted
+  ;; (not just harmlessly present) by forcing a real staleness: overwrite
+  ;; the file's bytes in place (same size, same dev/inode) then stamp the
+  ;; mtime back to its original value (any real write bumps mtime on its
+  ;; own — filesystem timestamp granularity can't be relied on to leave
+  ;; it alone, so pin it explicitly rather than hope), then confirm the
+  ;; second with-attrs call, sharing the same cache atom, returns the
+  ;; *first* call's (now-stale) hash rather than rehashing.
+  (with-tmp-tree [root]
+    (spit (str root "/a.txt") "AAAAA")
+    (let [h (jvm/host)
+          cache (atom {})
+          snap1 (fs/snapshot root {:host h})
+          enriched1 (fs/with-attrs snap1 {:host h :root root :cache cache})
+          original-hash (:hash (fs/get-entry enriched1 "a.txt"))
+          original-mtime (:mtime-ms (fs/get-entry snap1 "a.txt"))]
+      (is (= 1 (count @cache)))
+      (with-open [raf (java.io.RandomAccessFile. (str root "/a.txt") "rw")]
+        (.write raf (.getBytes "BBBBB" "UTF-8")))
+      (host/set-mtime! h (str root "/a.txt") original-mtime)
+      (let [snap2 (fs/snapshot root {:host h})]
+        (is (= original-mtime (:mtime-ms (fs/get-entry snap2 "a.txt")))
+            "test precondition: mtime must be pinned back, or this isn't testing the cache")
+        (let [enriched2 (fs/with-attrs snap2 {:host h :root root :cache cache})]
+          (is (= original-hash (:hash (fs/get-entry enriched2 "a.txt")))
+              "cache hit returned the stale hash rather than rehashing BBBBB")
+          (is (= 1 (count @cache)) "no new cache entry for the same memo key"))))))
+
+(deftest with-attrs-shared-cache-keeps-algs-separate
+  ;; a cache atom shared across two with-attrs calls that differ only in
+  ;; :alg must never let a :sha-256 request read back a cached :blake3
+  ;; tag (or vice versa) for the same (dev,inode,size,mtime) — alg has to
+  ;; be part of the memo key, not just the file identity.
+  (with-tmp-tree [root]
+    (spit (str root "/a.txt") "hello")
+    (let [h (jvm/host)
+          cache (atom {})
+          snap (fs/snapshot root {:host h})
+          blake3 (fs/with-attrs snap {:host h :root root :cache cache})
+          sha256 (fs/with-attrs snap {:host h :root root :cache cache :alg :sha-256})]
+      (is (= :blake3 (:alg (hash/parse-tag (:hash (fs/get-entry blake3 "a.txt"))))))
+      (is (= :sha-256 (:alg (hash/parse-tag (:hash (fs/get-entry sha256 "a.txt"))))))
+      (is (= 2 (count @cache)) "one cache entry per alg, not one shared/clobbered entry"))))
+
+(deftest with-attrs-rejects-unsupported-alg
+  (with-tmp-tree [root]
+    (spit (str root "/a.txt") "hello")
+    (let [h (jvm/host)
+          snap (fs/snapshot root {:host h})]
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (fs/with-attrs snap {:host h :root root :alg :md5}))))))
