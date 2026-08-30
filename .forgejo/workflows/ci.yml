@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Test on ${{ matrix.runner }}
+    # clojure, bb and clz all come from each runner daemon's PATH.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [mac, old-mac, homelab]
+    runs-on: ${{ matrix.runner }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show runtime versions
+        run: |
+          clojure -Sdescribe | head -3
+          bb --version
+          clz --version
+
+      - name: Suite on JVM Clojure, Babashka and clz
+        run: ./script/test-all.sh
