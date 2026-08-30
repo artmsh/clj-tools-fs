@@ -110,10 +110,20 @@
                           (empty? (host/list-dir h (abs path))))]
     (plan/kind-satisfied? kind entry no-children?)))
 
-(defn- execute-op! [h abs op durability]
+(defn- execute-op!
+  "`journal-path`/`idx` are only used by `:rm`: when journaling
+  (art/corevector-fs#5), `rm` stages into the journal's trash dir (a
+  rename, same `:crash :atomic` guarantee as a plain unlink — see
+  `corevector.fs.plan`'s `:crash` docstring) instead of really unlinking,
+  so `fs/rollback!` can restore it later without a copy. Without a
+  journal, `rm` is a plain unlink, exactly as wave 1."
+  [h abs op durability journal-path idx]
   (case (:op op)
     :mkdir (host/make-dir! h (abs (:path op)))
-    :rm (host/remove-file! h (abs (:path op)))
+    :rm (if journal-path
+          (do (journal/ensure-trash-dir! h journal-path)
+              (host/rename! h (abs (:path op)) (journal/trash-file-path journal-path idx)))
+          (host/remove-file! h (abs (:path op))))
     :rmdir (host/remove-dir! h (abs (:path op)))
     :write (host/write-file! h (abs (:path op)) (:content op) durability)
     :copy (host/copy-file! h (abs (:from op)) (abs (:to op)) durability)
@@ -144,7 +154,7 @@
           {:status :aborted :completed completed :remaining (vec remaining)
            :failure {:op op :clause bad-clause}}
           (do
-            (execute-op! h abs op durability)
+            (execute-op! h abs op durability journal-path idx)
             (when journal-path (journal/write-done! h journal-path idx durability))
             (recur (rest remaining) (inc idx) (conj completed op))))))))
 
@@ -167,13 +177,22 @@
   `corevector.fs.journal`'s docstring) and take its advisory lockfile for
   the duration, refusing (throwing) if another live writer already holds
   it. Without `:journal`, behaves exactly as before: no lock, no journal,
-  and an interrupted plan's recovery is the caller's job (re-`snapshot`,
-  re-`plan`, re-`apply!` — charter decision 4's convergence semantics, a
-  completed plan re-plans to `[]`). With it, an interrupted `apply!` is
-  recovered with `fs/recover!` instead — see its docstring; the lock and
-  `:end` record are only written on this call's own `:ok`/`:aborted`
-  return, never on an exception, so a real crash leaves both the lock and
-  the journal exactly where `recover!` expects to find them.
+  plain unlinking `rm`, and an interrupted plan's recovery is the caller's
+  job (re-`snapshot`, re-`plan`, re-`apply!` — charter decision 4's
+  convergence semantics, a completed plan re-plans to `[]`). With it, `rm`
+  trash-stages instead of unlinking (see `corevector.fs.journal`), an
+  interrupted `apply!` is recovered with `fs/recover!` instead of retried
+  directly, and a *completed* one can be undone with `fs/rollback!` — up
+  until this same journal `path` is reused: reusing `path` for a new
+  `apply!` after a prior run there finished (`:end`'d) truncates that
+  prior run's journal and trash first (real unlinks, per
+  `corevector.fs.journal/truncate!`), consuming its rollback history to
+  make way for the new one. Reusing `path` while a prior run is still
+  mid-flight (crashed, not yet `recover!`'d) is refused — `recover!` it
+  first. The lock and `:end` record are only written on this call's own
+  `:ok`/`:aborted` return, never on an exception, so a real crash leaves
+  both the lock and the journal exactly where `recover!` expects to find
+  them.
 
   `opts`: `{:host host-impl :durability :none|:fsync|:barrier :journal
   path :lock-stale-ms n}`. `:durability` defaults to `:fsync`, applied to
@@ -194,6 +213,13 @@
     (if journal-path
       (do
         (journal/acquire-lock! h journal-path (:lock-stale-ms opts journal/default-stale-ms))
+        (let [prior (journal/journal-state h journal-path)]
+          (cond
+            (nil? prior) nil
+            (:done? prior) (journal/truncate! h journal-path)
+            :else (do (journal/release-lock! h journal-path)
+                      (throw (ex-info "fs/apply!: journal at path has an incomplete prior run; call fs/recover! before starting a new plan"
+                                       {:journal journal-path})))))
         (journal/write-begin! h journal-path ordered durability)
         (let [result (run-remaining! h abs ordered 0 [] durability journal-path)]
           (when (= :ok (:status result)) (journal/write-end! h journal-path durability))
@@ -248,5 +274,70 @@
           (when (= :ok (:status result)) (journal/write-end! h journal-path durability))
           (journal/release-lock! h journal-path)
           result)))))
+
+(defn- undo-op!
+  "Inverse of `execute-op!`, applied by `rollback!`. `:rm`'s inverse only
+  makes sense under trash-staging (`journal-path` non-nil, which
+  `rollback!` always has — it requires `:journal`): rename the file back
+  from `(journal/trash-file-path journal-path idx)`, restoring its exact
+  bytes without a copy.
+
+  Every branch is guarded to be a no-op if its effect is already undone
+  (checked live, the same live-vs-journal spirit as `apply!`'s own
+  precondition re-checks) — `rollback!` itself has no per-step journal
+  record the way `run-remaining!` has `:done`, so this idempotence is
+  what makes a `rollback!` that's interrupted (crash, a genuinely failing
+  op further down the undo sequence) safely retryable: already-undone
+  steps are skipped rather than re-thrown against state that's no longer
+  there to touch."
+  [h abs journal-path idx op]
+  (case (:op op)
+    :mkdir (when (host/lstat h (abs (:path op))) (host/remove-dir! h (abs (:path op))))
+    :rm (when (host/lstat h (journal/trash-file-path journal-path idx))
+          (host/rename! h (journal/trash-file-path journal-path idx) (abs (:path op))))
+    :rmdir (when-not (host/lstat h (abs (:path op))) (host/make-dir! h (abs (:path op))))
+    :write (when (host/lstat h (abs (:path op))) (host/remove-file! h (abs (:path op))))
+    :copy (when (host/lstat h (abs (:to op))) (host/remove-file! h (abs (:to op))))
+    :mv (when (host/lstat h (abs (:to op))) (host/rename! h (abs (:to op)) (abs (:from op))))))
+
+(defn rollback!
+  "Undo a journaled `apply!`/`recover!` at `(:journal opts)`, in reverse
+  canonical order, restoring `root` to its pre-plan state: `:mkdir`/
+  `:rmdir` invert as `remove-dir!`/`make-dir!`, `:write`/`:copy` as
+  removing what they created, `:mv` as the reverse rename, and `:rm` —
+  the reason trash-staging exists (art/corevector-fs#5) — as a rename
+  *back* from the journal's trash dir, no copy needed.
+
+  Only ever undoes ops the journal actually marked `:done`: safe to call
+  on a fully completed run (`:end`'d) or on one still mid-flight/crashed
+  (undoes exactly the prefix that ran, leaving the never-attempted rest
+  alone) — either way it takes the lock first, refusing the same as
+  `apply!`/`recover!` if a live writer already holds it. On success,
+  truncates the journal too — nothing left to roll back to, and any
+  trash for those same `:rm`s has just been restored, not merely
+  referenced.
+
+  Returns `{:status :ok :undone [...ops, in the order undone...]}`, or
+  `{:status :nothing-to-rollback}` if `path` has no journal (or no
+  `:begin`) at all.
+
+  `opts`: `{:host host-impl :journal path :lock-stale-ms n}` — `:journal`
+  is required."
+  [root opts]
+  (let [h (or (:host opts) (throw (ex-info "fs/rollback! requires :host in opts" {:opts opts})))
+        journal-path (or (:journal opts) (throw (ex-info "fs/rollback! requires :journal in opts" {:opts opts})))
+        stale-ms (:lock-stale-ms opts journal/default-stale-ms)
+        state (journal/journal-state h journal-path)]
+    (if (nil? state)
+      {:status :nothing-to-rollback}
+      (let [{:keys [plan completed-count]} state
+            abs (fn [p] (str root "/" p))
+            done-ops (vec (take completed-count plan))
+            undo-order (reverse (map-indexed vector done-ops))]
+        (journal/acquire-lock! h journal-path stale-ms)
+        (doseq [[idx op] undo-order] (undo-op! h abs journal-path idx op))
+        (journal/truncate! h journal-path)
+        (journal/release-lock! h journal-path)
+        {:status :ok :undone (mapv second undo-order)}))))
 
 (defn host-capabilities [h] (host/capabilities h))

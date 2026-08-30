@@ -13,10 +13,13 @@
     :empty-dir}`. `:provenance` is `:stat` for every wave-1 clause — the
     key exists now so wave 2 can add `:hash`-provenance clauses (backed by
     `:verify :bytes`, charter decision 7) without changing this shape.
-  - `:crash` — always `:atomic` in wave 1: every op here is either a single
-    atomic syscall (mkdir/rename/unlink/rmdir) or a tmp-write + fsync +
-    atomic-rename (write/copy) — see `corevector.fs.host`. Room for wave
-    2's trash-staged rm to use a different value without a shape change.
+  - `:crash` — always `:atomic`: every op here is either a single atomic
+    syscall (mkdir/rename/unlink/rmdir) or a tmp-write + fsync +
+    atomic-rename (write/copy) — see `corevector.fs.host`. Wave 2's
+    trash-staged `rm` (art/corevector-fs#5, when `apply!`/`recover!` are
+    given `:journal`) stays `:atomic` too: it swaps the single `unlink`
+    syscall for a single `rename` into the journal's trash dir, not a
+    multi-step sequence — no shape change needed after all.
   - `:recover` — always `:reconverge` in wave 1 (recovery = re-plan against
     the same desired state, charter decision 4); there's no journal yet
     (wave 2) to recover *from*, so this is a documented placeholder."

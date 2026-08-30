@@ -3,7 +3,8 @@
   (just enough of the protocol for the record/lock primitives this
   namespace actually uses) — no real filesystem, so this runs on JVM
   Clojure, Babashka, and clz alike, same as `corevector.fs.plan-test`."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [corevector.fs.host :as host]
             [corevector.fs.journal :as journal]))
 
@@ -11,19 +12,34 @@
 
 (defn- fake-host
   "`opts`: `{:pid string :clock atom-of-long :alive? (fn [pid] bool)}`,
-  all optional."
+  all optional. `files` backs a minimal in-memory filesystem — plain
+  string value for a regular file's content, `:dir` sentinel for a
+  directory — just enough for `journal.cljc`'s trash-dir functions
+  (`ensure-trash-dir!`/`truncate!`) as well as its record/lock primitives;
+  everything else stays an `unused` stub."
   ([] (fake-host {}))
   ([{:keys [pid clock alive?] :or {pid "1" clock (atom 0) alive? (constantly true)}}]
    (let [files (atom {})]
      (reify host/Host
-       (lstat [_ p] (unused p))
-       (list-dir [_ p] (unused p))
+       (lstat [_ p] (when (contains? @files p) {:type (if (= :dir (get @files p)) :dir :file)}))
+       (list-dir [_ p]
+         (let [prefix (str p "/")]
+           (into [] (comp (filter #(str/starts-with? % prefix))
+                           (map #(subs % (count prefix)))
+                           (remove #(str/includes? % "/")))
+                 (keys @files))))
        (realpath [_ p] (unused p))
        (read-link [_ p] (unused p))
-       (make-dir! [_ p] (unused p))
-       (remove-dir! [_ p] (unused p))
+       (make-dir! [_ p]
+         (when (contains? @files p) (throw (ex-info "exists" {:path p})))
+         (swap! files assoc p :dir)
+         nil)
+       (remove-dir! [_ p] (swap! files dissoc p) nil)
        (remove-file! [_ path] (swap! files dissoc path) nil)
-       (rename! [_ f t] (unused [f t]))
+       (rename! [_ f t]
+         (when (contains? @files t) (throw (ex-info "exists" {:path t})))
+         (swap! files #(-> % (assoc t (get % f)) (dissoc f)))
+         nil)
        (write-file! [_ p c d] (unused [p c d]))
        (copy-file! [_ f t d] (unused [f t d]))
        (read-file [_ path] (get @files path))
@@ -103,6 +119,36 @@
 
 (deftest reap-stale-lock-no-op-without-a-lock
   (journal/reap-stale-lock! (fake-host) "/j"))
+
+;; ---------------------------------------------------------------------
+;; trash dir (art/corevector-fs#5: trash-staged rm + rollback!)
+
+(deftest trash-file-path-is-journal-adjacent-and-index-keyed
+  (is (= "/j.trash" (journal/trash-dir "/j")))
+  (is (= "/j.trash/3" (journal/trash-file-path "/j" 3))))
+
+(deftest ensure-trash-dir-is-idempotent
+  (let [h (fake-host)]
+    (journal/ensure-trash-dir! h "/j")
+    (is (= {:type :dir} (host/lstat h (journal/trash-dir "/j"))))
+    (journal/ensure-trash-dir! h "/j") ; second call: no "exists" throw
+    (is (= {:type :dir} (host/lstat h (journal/trash-dir "/j"))))))
+
+(deftest truncate-removes-trash-contents-dir-and-journal-file
+  (let [h (fake-host)]
+    (host/create-file! h "a" "hello")
+    (journal/write-begin! h "/j" [{:op :rm :path "a"}] :fsync)
+    (journal/ensure-trash-dir! h "/j")
+    (host/rename! h "a" (journal/trash-file-path "/j" 0))
+    (journal/write-done! h "/j" 0 :fsync)
+    (journal/write-end! h "/j" :fsync)
+    (journal/truncate! h "/j")
+    (is (nil? (host/lstat h (journal/trash-dir "/j"))))
+    (is (nil? (host/lstat h (journal/trash-file-path "/j" 0))))
+    (is (nil? (journal/journal-state h "/j")))))
+
+(deftest truncate-is-a-no-op-when-nothing-exists-yet
+  (journal/truncate! (fake-host) "/j"))
 
 (deftest reap-stale-lock-removes-only-when-stale
   (let [clock (atom 0)

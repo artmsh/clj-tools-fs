@@ -142,6 +142,7 @@
 (defn- journal-path-for [root] (str root ".journal"))
 
 (defn- delete-journal-files! [journal-path]
+  (delete-tree! (java.io.File. ^String (journal/trash-dir journal-path)))
   (doseq [f [journal-path (journal/lock-path journal-path)]]
     (.delete (java.io.File. ^String f))))
 
@@ -192,6 +193,91 @@
       (fs/apply! root [(fs/mkdir "sub")] {:host h :journal journal-path})
       (is (= {:status :already-complete} (fs/recover! root {:host h :journal journal-path}))))))
 
+;; --- trash-staged rm + rollback! (art/corevector-fs#5) ---
+
+(deftest apply-with-journal-trash-stages-rm-instead-of-unlinking
+  (with-tmp-tree+journal [root journal-path]
+    (let [h (jvm/host)
+          result (fs/apply! root [(fs/write "a.txt" "hello") (fs/rm "a.txt")]
+                             {:host h :journal journal-path})]
+      (is (= :ok (:status result)))
+      (is (nil? (fs/get-entry (fs/snapshot root {:host h}) "a.txt")))
+      ;; op index 1 (the :rm, canonical order preserves its slot here) —
+      ;; renamed, not unlinked, and byte-for-byte intact
+      (is (= "hello" (host/read-file h (journal/trash-file-path journal-path 1)))))))
+
+(deftest apply-without-journal-rm-is-a-plain-unlink
+  (with-tmp-tree [root]
+    (let [h (jvm/host)]
+      (fs/apply! root [(fs/write "a.txt" "hello") (fs/rm "a.txt")] {:host h})
+      (is (nil? (fs/get-entry (fs/snapshot root {:host h}) "a.txt"))))))
+
+(deftest rollback-restores-rmd-file-bytes-via-rename
+  (with-tmp-tree+journal [root journal-path]
+    (let [h (jvm/host)]
+      ;; a.txt pre-exists *before* this journaled plan — unlike the
+      ;; previous test's write-then-rm, rolling this plan back all the way
+      ;; must actually restore it, not net out to "never existed"
+      (host/write-file! h (str root "/a.txt") "hello" :fsync)
+      (fs/apply! root [(fs/rm "a.txt")] {:host h :journal journal-path})
+      (is (nil? (fs/get-entry (fs/snapshot root {:host h}) "a.txt")))
+      (let [result (fs/rollback! root {:host h :journal journal-path})]
+        (is (= :ok (:status result)))
+        (is (= "hello" (host/read-file h (str root "/a.txt"))))
+        ;; a successful rollback! reclaims the journal too — nothing left
+        ;; to roll back to
+        (is (nil? (journal/journal-state h journal-path)))
+        (is (nil? (host/lstat h (journal/trash-dir journal-path))))))))
+
+(deftest rollback-undoes-full-plan-in-reverse-canonical-order
+  (with-tmp-tree+journal [root journal-path]
+    (let [h (jvm/host)]
+      (fs/apply! root [(fs/mkdir "d")
+                        (fs/write "d/a.txt" "hi")
+                        (fs/copy "d/a.txt" "d/b.txt")
+                        (fs/mv "d/b.txt" "d/c.txt")
+                        (fs/rm "d/a.txt")]
+                       {:host h :journal journal-path})
+      (is (= #{"d" "d/c.txt"} (set (keys (fs/snapshot root {:host h})))))
+      (let [result (fs/rollback! root {:host h :journal journal-path})]
+        (is (= :ok (:status result)))
+        (is (= {} (fs/snapshot root {:host h})))))))
+
+(deftest rollback-restores-rmd-file-alongside-other-undone-ops
+  ;; unlike rollback-undoes-full-plan-in-reverse-canonical-order above,
+  ;; where the :rm'd file's own :write is also in-plan and rolled back
+  ;; (so the trash-restore is invisible to a snapshot-equality check —
+  ;; it'd pass even if the :rm undo branch were a no-op), this plan
+  ;; :rm's a file that predates the plan entirely: only an actual
+  ;; rename-from-trash can bring it back, alongside other undone ops.
+  (with-tmp-tree+journal [root journal-path]
+    (let [h (jvm/host)]
+      (host/write-file! h (str root "/keep.txt") "precious" :fsync)
+      (fs/apply! root [(fs/mkdir "d") (fs/rm "keep.txt") (fs/write "d/x.txt" "hi")]
+                 {:host h :journal journal-path})
+      (is (= #{"d" "d/x.txt"} (set (keys (fs/snapshot root {:host h})))))
+      (let [result (fs/rollback! root {:host h :journal journal-path})]
+        (is (= :ok (:status result)))
+        (is (= #{"keep.txt"} (set (keys (fs/snapshot root {:host h})))))
+        (is (= "precious" (host/read-file h (str root "/keep.txt"))))))))
+
+(deftest rollback-nothing-to-rollback-without-journal
+  (with-tmp-tree+journal [root journal-path]
+    (is (= {:status :nothing-to-rollback} (fs/rollback! root {:host (jvm/host) :journal journal-path})))))
+
+(deftest apply-reusing-completed-journal-path-truncates-prior-trash-and-history
+  (with-tmp-tree+journal [root journal-path]
+    (let [h (jvm/host)
+          old-trash (journal/trash-file-path journal-path 1)]
+      (fs/apply! root [(fs/write "a.txt" "hello") (fs/rm "a.txt")] {:host h :journal journal-path})
+      (is (= "hello" (host/read-file h old-trash)))
+      ;; reusing the same journal path for a fresh plan truncates the
+      ;; prior (completed) run first: its trash is really unlinked,
+      ;; consuming rollback! history for it
+      (fs/apply! root [(fs/mkdir "d")] {:host h :journal journal-path})
+      (is (nil? (host/read-file h old-trash)))
+      (is (some? (fs/get-entry (fs/snapshot root {:host h}) "d"))))))
+
 (defn- materialize! [h root snap file-content]
   (doseq [[path entry] snap]
     (case (:type entry)
@@ -200,55 +286,80 @@
 
 (defn- crashing-host
   "Wraps real host `h`: the `(inc crash-at)`-th call to any of the six
-  mutating primitives `apply!`'s `execute-op!` dispatches to throws
-  instead of forwarding — simulating the process dying *before* that op's
-  syscall runs, so ops `0..crash-at-1` are durably done (real effect +
-  journaled `:done`) and op `crash-at` never started. Journal/lock
-  bookkeeping (append-file!/create-file!/etc.) is never intercepted: only
-  the op-boundary itself is where a real kill -9 would land."
+  mutating primitives `apply!`'s `execute-op!` (and, for trash-staged
+  `rm`, `journal/ensure-trash-dir!`) dispatches to throws instead of
+  forwarding — simulating the process dying *before* that syscall runs.
+  `crash-at nil` never crashes — used to probe the real call count first
+  (trash-staged `rm` may cost 1 or 2 real syscalls depending on whether
+  its journal's trash dir already exists, so the number of these calls a
+  plan makes isn't always `(count ordered)`; see the total-calls probe
+  below). Journal/lock bookkeeping (append-file!/create-file!/etc.) is
+  never intercepted: only the mutating-syscall boundary is where a real
+  kill -9 would land. -> `[host calls-atom]`."
   [h crash-at]
   (let [calls (atom 0)
         maybe-crash! (fn []
-                        (when (= (swap! calls inc) (inc crash-at))
+                        (when (= (swap! calls inc) (some-> crash-at inc))
                           (throw (ex-info "simulated crash" {:crash-at crash-at}))))]
-    (reify host/Host
-      (lstat [_ p] (host/lstat h p))
-      (list-dir [_ p] (host/list-dir h p))
-      (realpath [_ p] (host/realpath h p))
-      (read-link [_ p] (host/read-link h p))
-      (make-dir! [_ p] (maybe-crash!) (host/make-dir! h p))
-      (remove-dir! [_ p] (maybe-crash!) (host/remove-dir! h p))
-      (remove-file! [_ p] (maybe-crash!) (host/remove-file! h p))
-      (rename! [_ f t] (maybe-crash!) (host/rename! h f t))
-      (write-file! [_ p c d] (maybe-crash!) (host/write-file! h p c d))
-      (copy-file! [_ f t d] (maybe-crash!) (host/copy-file! h f t d))
-      (read-file [_ p] (host/read-file h p))
-      (append-file! [_ p l d] (host/append-file! h p l d))
-      (create-file! [_ p c] (host/create-file! h p c))
-      (process-id [_] (host/process-id h))
-      (now-ms [_] (host/now-ms h))
-      (process-alive? [_ p] (host/process-alive? h p))
-      (capabilities [_] (host/capabilities h)))))
+    [(reify host/Host
+       (lstat [_ p] (host/lstat h p))
+       (list-dir [_ p] (host/list-dir h p))
+       (realpath [_ p] (host/realpath h p))
+       (read-link [_ p] (host/read-link h p))
+       (make-dir! [_ p] (maybe-crash!) (host/make-dir! h p))
+       (remove-dir! [_ p] (maybe-crash!) (host/remove-dir! h p))
+       (remove-file! [_ p] (maybe-crash!) (host/remove-file! h p))
+       (rename! [_ f t] (maybe-crash!) (host/rename! h f t))
+       (write-file! [_ p c d] (maybe-crash!) (host/write-file! h p c d))
+       (copy-file! [_ f t d] (maybe-crash!) (host/copy-file! h f t d))
+       (read-file [_ p] (host/read-file h p))
+       (append-file! [_ p l d] (host/append-file! h p l d))
+       (create-file! [_ p c] (host/create-file! h p c))
+       (process-id [_] (host/process-id h))
+       (now-ms [_] (host/now-ms h))
+       (process-alive? [_ p] (host/process-alive? h p))
+       (capabilities [_] (host/capabilities h)))
+     calls]))
 
 (deftest recover-converges-after-crash-at-every-op-boundary
   ;; art/corevector-fs#5 exit criterion: crash-injection, every op
   ;; boundary, generative. Generated (not hand-written) plans via the same
   ;; portable PRNG oracle-gen the JVM oracle-runner and clz/bb replay-test
-  ;; both trust; for each seed, kill mid-plan at every boundary and check
-  ;; `recover!` converges to exactly what an uninterrupted `apply!` +
-  ;; re-snapshot would (`simulate`'s equivalence, projected the same way
-  ;; the oracle does). No test.check here — plain seed iteration — so this
-  ;; runs under `bb test` too, per the issue's exit criterion.
+  ;; both trust; for each seed, kill mid-plan at every real mutating
+  ;; syscall boundary — not just once per logical op, since a plan's own
+  ;; first trash-staged `:rm` costs an extra `ensure-trash-dir!` call the
+  ;; very first time (probed for real below, never assumed as `(count
+  ;; ordered)`) — and check `recover!` converges to exactly what an
+  ;; uninterrupted `apply!` + re-snapshot would (`simulate`'s equivalence,
+  ;; projected the same way the oracle does). No test.check here — plain
+  ;; seed iteration — so this runs under `bb test` too, per the issue's
+  ;; exit criterion.
   (doseq [seed (range 300 320)]
     (let [{:keys [snapshot plan file-content]} (og/gen-case seed)
-          ordered (plan/canonical-order plan)
-          n (count ordered)]
-      (doseq [crash-at (range n)]
+          ;; Probe the real mutating-syscall count for *this* plan, rather
+          ;; than assuming `(count ordered)`: trash-staged `rm` costs an
+          ;; extra `ensure-trash-dir!` call the first time a plan's trash
+          ;; dir doesn't exist yet. `(dec ...)` drops the one call this
+          ;; total always includes beyond the op loop itself — the
+          ;; successful run's own `release-lock!` — so the range below
+          ;; stays scoped to "mid-plan" boundaries, never the post-`:end`
+          ;; cleanup step (crashing there is real but already covered by
+          ;; `recover-nothing-to-recover-reaps-a-stale-orphaned-lock`, not
+          ;; this test's concern).
+          total-calls (with-tmp-tree+journal [probe-root probe-journal]
+                        (let [real (jvm/host)
+                              [ch calls] (crashing-host real nil)]
+                          (materialize! real probe-root snapshot file-content)
+                          (let [probe (fs/apply! probe-root plan {:host ch :journal probe-journal})]
+                            (is (= :ok (:status probe)) (str "seed " seed " probe run")))
+                          @calls))]
+      (doseq [crash-at (range (dec total-calls))]
         (with-tmp-tree+journal [root journal-path]
-          (let [real (jvm/host)]
+          (let [real (jvm/host)
+                [ch _] (crashing-host real crash-at)]
             (materialize! real root snapshot file-content)
             (is (thrown? Exception
-                         (fs/apply! root plan {:host (crashing-host real crash-at) :journal journal-path}))
+                         (fs/apply! root plan {:host ch :journal journal-path}))
                 (str "seed " seed " crash-at " crash-at))
             ;; recovery runs as a fresh process would: a plain, non-crashing
             ;; host. :lock-stale-ms 0 stands in for process-alive?'s pid
@@ -282,3 +393,49 @@
       (let [result (fs/recover! root {:host h :journal journal-path})] ; default stale-ms
         (is (= {:status :nothing-to-recover} result))
         (is (nil? (host/read-file h (journal/lock-path journal-path))))))))
+
+(deftest rollback-undoes-only-completed-prefix-when-mid-flight
+  (with-tmp-tree+journal [root journal-path]
+    (let [real (jvm/host)
+          [ch _] (crashing-host real 1)] ; op0 (mkdir) durably runs, op1 (write) never starts
+      (is (thrown? Exception
+                   (fs/apply! root [(fs/mkdir "d") (fs/write "d/a.txt" "hi")]
+                              {:host ch :journal journal-path})))
+      ;; same-pid limitation as the crash-injection suite above: the
+      ;; "crashed" apply! still holds the lock under this JVM's own real
+      ;; pid, so rollback! (a fresh process in reality) needs the age
+      ;; shortcut to take it over.
+      (let [result (fs/rollback! root {:host real :journal journal-path :lock-stale-ms 0})]
+        (is (= :ok (:status result)))
+        (is (= [(fs/mkdir "d")] (:undone result)))
+        (is (= {} (fs/snapshot root {:host real})))))))
+
+(deftest rollback-resumes-after-a-crash-mid-rollback
+  ;; undo-op! has no per-step journal record the way run-remaining! has
+  ;; :done, so it must be idempotent instead: a rollback! interrupted
+  ;; partway through its undo loop needs a retry to converge rather than
+  ;; re-throwing forever against state the first attempt already cleared.
+  (with-tmp-tree+journal [root journal-path]
+    (let [real (jvm/host)]
+      (fs/apply! root [(fs/mkdir "d") (fs/write "d/a.txt" "hi")] {:host real :journal journal-path})
+      (let [[ch _] (crashing-host real 1)] ; undo of :write (op1) succeeds, undo of :mkdir (op0) crashes
+        (is (thrown? Exception (fs/rollback! root {:host ch :journal journal-path}))))
+      ;; d/a.txt is already gone from the interrupted attempt; d itself
+      ;; is still there. Same-pid limitation as elsewhere in this file.
+      (let [result (fs/rollback! root {:host real :journal journal-path :lock-stale-ms 0})]
+        (is (= :ok (:status result)))
+        (is (= {} (fs/snapshot root {:host real})))))))
+
+(deftest apply-reusing-incomplete-journal-path-refuses
+  (with-tmp-tree+journal [root journal-path]
+    (let [real (jvm/host)
+          [ch _] (crashing-host real 0)] ; op0 never starts: :begin written, no :done, no :end
+      (is (thrown? Exception (fs/apply! root [(fs/mkdir "d")] {:host ch :journal journal-path})))
+      (is (thrown-with-msg? Exception #"incomplete prior run"
+                             (fs/apply! root [(fs/mkdir "e")] {:host real :journal journal-path :lock-stale-ms 0})))
+      ;; refused before touching the journal or the tree: the original
+      ;; incomplete run is untouched and still recover!-able
+      (is (nil? (fs/get-entry (fs/snapshot root {:host real}) "e")))
+      (let [result (fs/recover! root {:host real :journal journal-path})]
+        (is (= :ok (:status result)))
+        (is (some? (fs/get-entry (fs/snapshot root {:host real}) "d")))))))

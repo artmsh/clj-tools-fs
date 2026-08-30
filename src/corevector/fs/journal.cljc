@@ -8,8 +8,18 @@
 
   Journal path is always explicit (`apply!`/`recover!`'s `:journal` opt)
   and must live *outside* the tree it's journaling: `fs/snapshot` and
-  `recover!`'s own re-stats would otherwise see the journal file and its
-  lockfile as ordinary entries under `root`.
+  `recover!`'s own re-stats would otherwise see the journal file, its
+  lockfile, and its trash dir (below) as ordinary entries under `root`.
+
+  Trash-staged `rm` (charter decision 4): a journaled `apply!`/`recover!`
+  turns each `:rm` into a rename into `(trash-dir path)` rather than an
+  unlink — see `trash-file-path`. The real unlink is deferred until
+  `truncate!`, which `apply!` calls automatically on a *completed*
+  (`:end`'d) prior journal at the same path before starting a new plan
+  there — so `fs/rollback!` (`corevector.fs`) can always undo the most
+  recently completed journaled `apply!`, restoring `:rm`'d bytes with a
+  rename instead of a copy, right up until either `rollback!` itself or
+  the next `apply!` at that path consumes that history.
 
   Record shapes, one per line, written in this order and never rewritten:
   `{:type :begin :plan [...canonical-ordered ops...]}` once, before any
@@ -31,6 +41,51 @@
   30000)
 
 (defn lock-path [journal-path] (str journal-path ".lock"))
+
+(defn trash-dir
+  "Journal-adjacent staging dir for trash-staged `rm` (art/corevector-fs#5,
+  charter decision 4). `fs/apply!`/`fs/recover!` rename an `:rm` op's file
+  here instead of unlinking it — see `trash-file-path` and `truncate!`."
+  [journal-path]
+  (str journal-path ".trash"))
+
+(defn trash-file-path
+  "Where op `index`'s `:rm` lands inside `(trash-dir journal-path)`. Named
+  by plan index alone — unique within one journal's lifetime (indices are
+  never reused until `truncate!` resets it), and deterministically
+  recomputable by `recover!`/`rollback!` from the journal's own `:plan`,
+  with no extra journal record needed to remember it."
+  [journal-path index]
+  (str (trash-dir journal-path) "/" index))
+
+(defn ensure-trash-dir!
+  "Create `(trash-dir journal-path)` if it doesn't exist yet. Safe to call
+  before every trash-staged `rm`; no-op once the dir exists. Callers must
+  already hold the journal's lock — see `acquire-lock!` — so this never
+  races another writer."
+  [h journal-path]
+  (let [dir (trash-dir journal-path)]
+    (when-not (host/lstat h dir)
+      (host/make-dir! h dir)))
+  nil)
+
+(defn truncate!
+  "Reclaim journal `path`: really unlinks everything trash-staged `rm`
+  deferred (charter: \"real unlink deferred to journal truncation\") and
+  deletes the journal file itself, resetting `path` to a clean slate a
+  fresh `apply!` can reuse. Does *not* touch the lockfile — call this only
+  while already holding it (`apply!`/`rollback!` do, around their own
+  `write-begin!`/`release-lock!`). No-op on any piece that doesn't exist,
+  so it's safe to call speculatively."
+  [h path]
+  (let [dir (trash-dir path)]
+    (when (host/lstat h dir)
+      (doseq [f (host/list-dir h dir)]
+        (host/remove-file! h (str dir "/" f)))
+      (host/remove-dir! h dir)))
+  (when (host/read-file h path)
+    (host/remove-file! h path))
+  nil)
 
 ;; ---------------------------------------------------------------------
 ;; records
