@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [mac, old-mac, homelab]
+        runner: [mac, nixos, homelab]
     runs-on: ${{ matrix.runner }}
 
     steps:
