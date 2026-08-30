@@ -14,6 +14,7 @@
             corevector.fs.selector-test
             corevector.fs.plan-test
             corevector.fs.editor-test
+            corevector.fs.differ-test
             corevector.fs.journal-test
             corevector.fs.replay-test
             corevector.fs.hash-test
@@ -24,6 +25,7 @@
   ['corevector.fs.selector-test
    'corevector.fs.plan-test
    'corevector.fs.editor-test
+   'corevector.fs.differ-test
    'corevector.fs.journal-test
    'corevector.fs.replay-test
    'corevector.fs.hash-test

@@ -10,7 +10,8 @@
   `dry-run`, `select`) is pure data manipulation with zero IO of its own,
   which is what lets this whole namespace load and run unmodified on JVM
   Clojure, Babashka, and clz."
-  (:require [corevector.fs.editor :as editor]
+  (:require [corevector.fs.differ :as differ]
+            [corevector.fs.editor :as editor]
             [corevector.fs.hash :as hash]
             [corevector.fs.host :as host]
             [corevector.fs.journal :as journal]
@@ -148,12 +149,19 @@
 ;; value editors (re-exported from corevector.fs.editor — art/corevector-fs#6,
 ;; charter decision 9): pure snapshot-value -> snapshot-value edits, no
 ;; plan/apply cycle. See that namespace's docstring for the intent-log
-;; metadata contract `fs/plan-diff` will consume.
+;; metadata contract `fs/plan-diff` consumes.
 
 (def move editor/move)
 (def rewrite-names editor/rewrite-names)
 (def write-content editor/write-content)
 (def intent-log editor/intent-log)
+
+;; ---------------------------------------------------------------------
+;; differ (re-exported from corevector.fs.differ — art/corevector-fs#6,
+;; charter decision 9, slice 2): (old-snap, desired-snap) -> plan.
+
+(def plan-diff differ/plan-diff)
+(def plan-diff-warnings differ/warnings)
 
 ;; ---------------------------------------------------------------------
 ;; op constructors, plan interpreters (re-exported from corevector.fs.plan
