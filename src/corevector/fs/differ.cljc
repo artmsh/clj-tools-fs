@@ -56,7 +56,8 @@
   attached only after `plan/canonical-order` + `plan/fuse` have both run,
   since both rebuild the plan vector via `mapv`/`into` and metadata does
   not survive that; see `warnings` below."
-  (:require [corevector.fs.editor :as editor]
+  (:require [clojure.string :as str]
+            [corevector.fs.editor :as editor]
             [corevector.fs.plan :as plan]))
 
 ;; ---------------------------------------------------------------------
@@ -65,6 +66,14 @@
 (defn- subtree-paths [snap path]
   (into (sorted-set) (map first) (plan/subtree-range snap path)))
 
+(defn- live-subtree
+  "Paths currently in `live` (a flat path set, not a snap) at-or-under
+  `root` — the same subtree membership rule `plan/subtree-range` applies
+  to a real sorted-map snap, just against the intent-log's running virtual
+  path set instead."
+  [live root]
+  (into (sorted-set) (filter #(or (= % root) (str/starts-with? % (str root "/")))) live))
+
 (defn- consume-intents
   "-> `{:ops [...] :consumed-old #{} :consumed-desired #{}}`. Processes
   `desired`'s intent log in order, literally (each entry becomes one op
@@ -72,26 +81,54 @@
   by a `move`/`rewrite-name` costs one extra, un-fused `write` op (`fuse`
   only chains `mv`-`mv`, not `write`-`mv`); still correct, just not
   minimal. A moved-then-moved-again subtree *does* fuse: two `mv` hops in
-  a row is exactly what `plan/fuse`'s mv-chain rewrite collapses."
+  a row is exactly what `plan/fuse`'s mv-chain rewrite collapses.
+
+  Internally threads `:live` — the intent log's own running *virtual*
+  path set, seeded from `old`'s paths and updated by every entry exactly
+  as the real `corevector.fs.editor` call updated its snapshot value (a
+  `move`/`rewrite-name` relocates its whole subtree's paths; a
+  `write-content` adds its one path). A `write-content path` entry's
+  `pre-exists?` (whether it needs a preceding `rm`) has to check *this*,
+  not `(contains? old path)`: by the time this op actually runs, an
+  earlier entry in the same intent log may have already changed whether
+  `path` is occupied — moved something away from it (`(move snap \"d\"
+  \"f\")` then `(write-content snap \"d\" ...)`, an ordinary \"move this
+  out of the way, put something new here\" edit: `path` reads as
+  present in `old` but is actually vacant by the time this op runs), or
+  moved something *onto* it (`(write-content snap \"p\" ...)` then
+  `(move snap \"p\" \"q\")` then `(write-content snap \"q\" ...)`: `q`
+  reads as absent from `old` but is actually occupied — by the first
+  write, relocated — by the time this second write to it runs). Getting
+  `pre-exists?` wrong either way produces an unsatisfiable plan: a
+  missing `rm` before a `write` whose precondition needs the path
+  absent, or a spurious `rm` hoisted (by `plan-diff`'s removals-first
+  reorder) ahead of the `mv` whose precondition needs the path present."
   [old desired]
-  (reduce
-   (fn [acc {:keys [type from to path content]}]
-     (case type
-       (:move :rewrite-name)
-       (-> acc
-           (update :ops conj (plan/mv from to))
-           (update :consumed-old into (subtree-paths old from))
-           (update :consumed-desired into (subtree-paths desired to)))
-       :write-content
-       (let [pre-exists? (contains? old path)]
-         (-> acc
-             (update :ops (fn [ops] (cond-> ops
-                                       pre-exists? (conj (plan/rm path))
-                                       true (conj (plan/write path content)))))
-             (update :consumed-old (fn [s] (cond-> s pre-exists? (conj path))))
-             (update :consumed-desired conj path)))))
-   {:ops [] :consumed-old (sorted-set) :consumed-desired (sorted-set)}
-   (editor/intent-log desired)))
+  (-> (reduce
+       (fn [acc {:keys [type from to path content]}]
+         (case type
+           (:move :rewrite-name)
+           (let [from-paths (subtree-paths old from)
+                 to-paths (subtree-paths desired to)
+                 live-from (live-subtree (:live acc) from)
+                 live-to (into (sorted-set) (map #(plan/rewrite-prefix % from to)) live-from)]
+             (-> acc
+                 (update :ops conj (plan/mv from to))
+                 (update :consumed-old into from-paths)
+                 (update :consumed-desired into to-paths)
+                 (update :live #(-> (reduce disj % live-from) (into live-to)))))
+           :write-content
+           (let [pre-exists? (contains? (:live acc) path)]
+             (-> acc
+                 (update :ops (fn [ops] (cond-> ops
+                                           pre-exists? (conj (plan/rm path))
+                                           true (conj (plan/write path content)))))
+                 (update :consumed-old (fn [s] (cond-> s (contains? old path) (conj path))))
+                 (update :consumed-desired conj path)
+                 (update :live conj path)))))
+       {:ops [] :consumed-old (sorted-set) :consumed-desired (sorted-set) :live (set (keys old))}
+       (editor/intent-log desired))
+      (dissoc :live)))
 
 ;; ---------------------------------------------------------------------
 ;; step 2: Merkle-guess pairing (always-on remainder pass, not a fallback)

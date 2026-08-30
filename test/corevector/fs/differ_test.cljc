@@ -1,6 +1,7 @@
 (ns corevector.fs.differ-test
   (:require [clojure.test :refer [deftest is testing]]
             [corevector.fs.differ :as differ]
+            [corevector.fs.differ-gen :as dg]
             [corevector.fs.editor :as editor]
             [corevector.fs.plan :as plan]))
 
@@ -188,3 +189,46 @@
 
 (deftest no-plan-diff-has-empty-warnings-by-default
   (is (= [] (differ/warnings (differ/plan-diff snap0 snap0)))))
+
+(deftest write-content-intent-to-a-path-vacated-earlier-in-the-same-log-converges
+  ;; Regression for a `consume-intents` bug the differ-gen property sweep
+  ;; (below) surfaced: `write-content`'s "does this path need a preceding
+  ;; `rm`?" check used to ask only `old` — wrong once an earlier intent in
+  ;; the *same* `desired` log already changed `path`'s occupancy. Here
+  ;; `move d f` vacates "d", then `write-content d ...` reoccupies it:
+  ;; `consume-intents` must see "d" as live-again (via its own running
+  ;; `:live` path set, not `old`'s stale membership) and emit an `rm d`
+  ;; before the write, or `simulate` ends up trying to create an already-
+  ;; occupied path.
+  (let [desired (-> snap0
+                     (editor/move "d/a.txt" "f")
+                     (editor/write-content "d/a.txt" "reoccupied"))
+        plan (differ/plan-diff snap0 desired)]
+    (is (= [] (differ/warnings plan)))
+    (is (converges? snap0 plan desired))))
+
+;; ---------------------------------------------------------------------
+;; art/corevector-fs#6 exit criterion: "differ property green" —
+;; `simulate(plan-diff(a,b))` applied to `a` ≡ `b`, generative over random
+;; edit sequences. Portable seed sweep (`corevector.fs.differ-gen`), same
+;; shape as `corevector.fs.replay-test`'s wave-1 sweeps: no test.check
+;; needed since `plan-diff` and `simulate` are both pure, so this runs on
+;; every host (JVM Clojure, Babashka, clz) via this one namespace.
+;;
+;; `differ-gen` excludes one narrower shape from this sweep — a
+;; `write-content`/`move` reusing a path an earlier `move`/`rewrite-names`
+;; in the same sequence already touched — because that shape hits a
+;; separate, still-open `plan-diff` correctness gap (op-ordering, not
+;; intent consumption): art/corevector-fs#22. The "vacate, then write"
+;; instance of that shape that *is* fixed is pinned above as its own unit
+;; test rather than swept here; see `differ-gen`'s namespace docstring for
+;; the exact boundary.
+(def ^:private property-seeds (range 2000))
+
+(deftest plan-diff-simulate-round-trip-across-generated-edit-sequences
+  (testing "simulate(plan-diff(old, desired)) converges to desired, for every generated case"
+    (doseq [seed property-seeds]
+      (let [{:keys [old desired]} (dg/gen-case seed)
+            plan (differ/plan-diff old desired)]
+        (is (= [] (differ/warnings plan)) (str "seed " seed " warnings"))
+        (is (converges? old plan desired) (str "seed " seed " convergence"))))))
