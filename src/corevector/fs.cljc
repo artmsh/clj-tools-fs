@@ -67,6 +67,82 @@
                 (subseq snap >= (str dir-path "/") < (str dir-path "/￿")))))
 
 ;; ---------------------------------------------------------------------
+;; with-attrs: hash enrichment (art/corevector-fs#5, part 2/3 of hash
+;; attrs; charter decision 7)
+
+(defn- hash-memo-key
+  "`[alg dev inode size mtime]` — decision 7's memoization key is `(dev,
+  inode, size, mtime)`, the file-identity part; `alg` is prepended so one
+  shared `:cache` atom can safely serve both `:blake3` and `:sha-256`
+  calls without a `:sha-256` request ever reading back a `:blake3` tag a
+  prior call cached under the same file identity. Path is deliberately
+  not part of it: a memo keyed on path would survive a rename onto stale
+  content; keyed on `(size, mtime)` alone would collide across
+  devices/filesystems reusing inode numbers."
+  [alg entry]
+  [alg (:dev entry) (:ino entry) (:size entry) (:mtime-ms entry)])
+
+(defn with-attrs
+  "Returns `snap` with `:hash` merged onto every `:file` entry — the
+  alg-tagged digest string `corevector.fs.hash/tag` produces (default
+  `:alg :blake3`, decision 7; `:sha-256` selectable). Non-file entries
+  (`:dir` `:symlink` `:other`) are left untouched; hashing file content
+  only is what \"dedupe attribute\" means here.
+
+  Hashing runs in parallel via futures when `(:parallel-hash?
+  (host-capabilities host))` is true, sequentially otherwise —
+  `with-attrs` never spawns a future a host hasn't declared it has
+  (decision 7's \"parallel via futures where host has them\").
+
+  `opts`: `{:host :root :alg :cache}`. `:host` and `:root` (the absolute
+  path `snap` was taken from — needed to turn each relative path back
+  into a real one for `host/hash-file`) are required. `:alg` defaults to
+  `:blake3`; must be in `(:hash-algs (host-capabilities host))`, checked
+  up front (throws before any hashing, not partway through). `:cache`
+  (optional) is an atom of `{[alg dev ino size mtime-ms] hash-tag}` — pass
+  the same atom across repeated `with-attrs` calls (e.g. a live dedupe
+  scan re-snapshotting a tree over time) to skip re-hashing files whose
+  `hash-memo-key` hasn't changed since the last call, per decision 7's
+  memoization requirement; `alg` is part of the key, so one shared atom
+  safely serves calls at different `:alg`s too. Defaults to a fresh
+  call-scoped atom, which still de-dupes repeats *within* one call (e.g.
+  two hardlinked paths sharing a `(dev, inode)`) but remembers nothing
+  after `with-attrs` returns.
+
+  A `:hash` is only as fresh as its memo key is honest: a cache hit
+  returns whatever was hashed the *last* time that `(alg, dev, inode,
+  size, mtime)` was seen, not necessarily the file's current bytes (in-
+  place overwrites that don't move `size`/`mtime` are the one way this
+  can go stale — real writes normally bump `mtime`). That's fine for
+  dedupe *candidate* selection, which is what this attribute is for; a
+  hash-justified destructive op must still confirm via `:verify :bytes`
+  (issue #5, slice 3/3) before acting, never trust `:hash` alone."
+  [snap {:keys [host root alg cache] :or {alg :blake3}}]
+  (let [host (or host (throw (ex-info "fs/with-attrs requires :host in opts" {})))
+        root (or root (throw (ex-info "fs/with-attrs requires :root in opts" {})))
+        supported (:hash-algs (host/capabilities host))]
+    (when-not (contains? supported alg)
+      (throw (ex-info "fs/with-attrs: alg not supported by this host"
+                       {:alg alg :supported supported})))
+    (let [cache (or cache (atom {}))
+          file-paths (for [[path entry] (entries snap) :when (= :file (:type entry))] path)
+          hash-one (fn [path]
+                     (let [k (hash-memo-key alg (get snap path))]
+                       (if-let [cached (get @cache k)]
+                         cached
+                         (let [tag (host/hash-file host (str root "/" path) alg)]
+                           (swap! cache assoc k tag)
+                           tag))))
+          ;; futures only pay off past the thread-spawn overhead of a
+          ;; single hash — one file runs sequentially even when the host
+          ;; supports parallelism.
+          parallel? (and (:parallel-hash? (host/capabilities host)) (next file-paths))
+          path->hash (if parallel?
+                       (into {} (map deref) (mapv #(future [% (hash-one %)]) file-paths))
+                       (into {} (map (fn [p] [p (hash-one p)])) file-paths))]
+      (reduce-kv (fn [s path h] (update s path assoc :hash h)) snap path->hash))))
+
+;; ---------------------------------------------------------------------
 ;; op constructors, plan interpreters (re-exported from corevector.fs.plan
 ;; — pure, zero-dep, live here too so `corevector.fs` alone is a complete
 ;; single-require surface per the charter's `ns corevector.fs`).

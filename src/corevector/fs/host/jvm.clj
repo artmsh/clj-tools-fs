@@ -13,7 +13,9 @@
   being JVM-only forever: it's a protocol precisely so a future clz adapter
   (blocked on new Zig builtins, art/corevector-fs#1 decision 13) can satisfy
   it without touching this namespace."
-  (:require [clojure.string :as str])
+  (:require [clojure.string :as str]
+            [corevector.fs.hash :as hash]
+            [corevector.fs.host.digest :as digest])
   (:import (java.io ByteArrayOutputStream)
            (java.nio.file CopyOption
                            Files
@@ -214,17 +216,28 @@
       ;; alive per this method's documented default — see host.cljc.
       (catch Throwable _ true)))
 
+  (hash-file [_ path alg]
+    (let [bytes (try (Files/readAllBytes (->path path))
+                      (catch java.nio.file.NoSuchFileException _ nil))]
+      (when bytes
+        (hash/tag alg (case alg
+                        :blake3 (digest/blake3-hex bytes)
+                        :sha-256 (digest/sha256-hex bytes))))))
+
   (capabilities [_]
     ;; art/corevector-fs#4: verified on Babashka too, not just JVM Clojure
     ;; — same values, no bb-specific gap. bb's FileChannel/force and
     ;; java.nio.file class set match the JVM's exactly (it IS a JVM), so
     ;; :durability-max stays :barrier rather than degrading to :fsync.
     {:durability-max :barrier
-     :folding-tier :probe   ; case-fold behavior varies per mounted volume; must
-                             ; be probed (charter decision 12's :case :auto), not
-                             ; assumed from the host OS.
-     :watch-tier :poll      ; no native watch adapter yet (live! is post-wave-3).
-     :hash-algs #{}}))      ; content hashing lands in wave 2 (charter decision 7).
+     :folding-tier :probe    ; case-fold behavior varies per mounted volume; must
+                              ; be probed (charter decision 12's :case :auto), not
+                              ; assumed from the host OS.
+     :watch-tier :poll       ; no native watch adapter yet (live! is post-wave-3).
+     :hash-algs hash/algs    ; both vendored (:blake3 default) and JDK (:sha-256),
+                              ; charter decision 7.
+     :parallel-hash? true})) ; both JVM Clojure and bb have real `future`s — verified
+                              ; on bb too, same reasoning as :durability-max above.
 
 (defn host
   "The reference JVM `Host`. `(fs/snapshot path {:host (jvm/host)})`."
