@@ -85,6 +85,7 @@
 (def resolve-conflicts plan/resolve-conflicts)
 (def simulate plan/simulate)
 (def dry-run plan/dry-run)
+(def fuse plan/fuse)
 
 ;; ---------------------------------------------------------------------
 ;; selectors (re-exported from corevector.fs.selector)

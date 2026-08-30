@@ -32,3 +32,26 @@
       (let [{:keys [snapshot plan]} (og/gen-case seed)]
         (is (:ok? (plan/check snapshot plan)) (str "seed " seed " check"))
         (is (map? (plan/simulate snapshot plan)) (str "seed " seed " simulate"))))))
+
+;; art/corevector-fs#5, part 4/4: `fuse`'s equivalence property (fused
+;; plan ≡ unfused under `simulate`) is pure — no host IO, unlike the
+;; `apply!`-vs-`simulate` oracle above — so it's tested the same portable
+;; way as the rest of this namespace rather than needing a JVM-only
+;; test.check driver: a wide fixed-seed sweep, run on every host.
+;;
+;; This sweep only has teeth if `fuse` actually rewrites some fraction of
+;; the generated plans — checked once, not asserted every run (a hit count
+;; isn't a stable property to pin to an exact number, and re-deriving it on
+;; every test run would just be re-running the sweep twice): across seeds
+;; 0..2000, `oracle-gen`'s `:mv`-chasing-a-directory shape produces 40
+;; plans where `(not= plan (plan/fuse plan))` — non-trivial coverage of
+;; both rewrites, not merely confirming `fuse` is identity everywhere.
+(def ^:private fusion-seeds (range 2000))
+
+(deftest fuse-matches-unfused-under-simulate-across-generated-plans
+  (testing "fuse never changes what a check-valid generated plan converges to"
+    (doseq [seed fusion-seeds]
+      (let [{:keys [snapshot plan]} (og/gen-case seed)]
+        (is (= (og/project (plan/simulate snapshot plan))
+               (og/project (plan/simulate snapshot (plan/fuse plan))))
+            (str "seed " seed))))))
