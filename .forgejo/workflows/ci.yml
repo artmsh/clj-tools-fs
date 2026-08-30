@@ -26,4 +26,7 @@ jobs:
           clz --version
 
       - name: Suite on JVM Clojure, Babashka and clz
-        run: ./script/test-all.sh
+        # bash, not ./script/test-all.sh: the executable bit doesn't survive
+        # checkout on the nixos runner (host-mode checkout under systemd
+        # hardening), so this must not depend on it.
+        run: bash script/test-all.sh
