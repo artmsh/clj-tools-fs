@@ -653,6 +653,97 @@
                    (fs/with-attrs snap {:host h :root root :alg :md5}))))))
 
 ;; ---------------------------------------------------------------------
+;; merkle-hash (art/corevector-fs#6, slice 3)
+
+(defn- enriched-snap+hash [root h]
+  (fs/merkle-hash (fs/with-attrs (fs/snapshot root {:host h}) {:host h :root root}) {:host h}))
+
+(deftest merkle-hash-merges-hash-onto-every-dir-only
+  (with-tmp-tree [root]
+    (spit (str root "/a.txt") "hello")
+    (.mkdir (java.io.File. root "d"))
+    (spit (str root "/d/b.txt") "world")
+    (let [h (jvm/host)
+          {:keys [snap hash]} (enriched-snap+hash root h)]
+      (is (some? hash))
+      (is (some? (:hash (fs/get-entry snap "d"))))
+      ;; file entries keep with-attrs's own :hash untouched, not overwritten
+      (is (= (hash/tag :blake3 (digest/blake3-hex (.getBytes "hello" "UTF-8")))
+             (:hash (fs/get-entry snap "a.txt")))))))
+
+(deftest merkle-hash-is-deterministic-across-independent-snapshots
+  (with-tmp-tree [root]
+    (spit (str root "/a.txt") "hello")
+    (.mkdir (java.io.File. root "d"))
+    (spit (str root "/d/b.txt") "world")
+    (let [h (jvm/host)]
+      (is (= (:hash (enriched-snap+hash root h)) (:hash (enriched-snap+hash root h)))))))
+
+(deftest merkle-hash-changes-at-every-ancestor-when-a-leaf-changes
+  (with-tmp-tree [root]
+    (spit (str root "/a.txt") "hello")
+    (.mkdir (java.io.File. root "d"))
+    (spit (str root "/d/b.txt") "world")
+    (let [h (jvm/host)
+          before (enriched-snap+hash root h)]
+      (spit (str root "/d/b.txt") "world!")
+      (let [after (enriched-snap+hash root h)]
+        (is (not= (:hash before) (:hash after)) "root hash")
+        (is (not= (:hash (fs/get-entry (:snap before) "d")) (:hash (fs/get-entry (:snap after) "d")))
+            "d's own hash")))))
+
+(deftest merkle-hash-unaffected-sibling-subtree-stays-the-same
+  (with-tmp-tree [root]
+    (.mkdir (java.io.File. root "d1"))
+    (spit (str root "/d1/x.txt") "x")
+    (.mkdir (java.io.File. root "d2"))
+    (spit (str root "/d2/y.txt") "y")
+    (let [h (jvm/host)
+          before (enriched-snap+hash root h)]
+      (spit (str root "/d1/x.txt") "x!")
+      (let [after (enriched-snap+hash root h)]
+        (is (not= (:hash (fs/get-entry (:snap before) "d1")) (:hash (fs/get-entry (:snap after) "d1"))))
+        (is (= (:hash (fs/get-entry (:snap before) "d2")) (:hash (fs/get-entry (:snap after) "d2")))
+            "d2's subtree never changed — its hash must not move just because a sibling did")))))
+
+(deftest merkle-hash-rename-alone-changes-the-hash-not-just-content
+  ;; same bytes, different name at the same position — a rename is a
+  ;; structural change the aggregate must catch, not just a content diff.
+  (with-tmp-tree [root]
+    (spit (str root "/a.txt") "hello")
+    (let [h (jvm/host)
+          before (enriched-snap+hash root h)]
+      (host/rename! h (str root "/a.txt") (str root "/b.txt"))
+      (let [after (enriched-snap+hash root h)]
+        (is (not= (:hash before) (:hash after)))))))
+
+(deftest merkle-hash-symlink-uses-target-as-content-no-digest-needed
+  (with-tmp-tree [root]
+    (spit (str root "/a.txt") "hello")
+    (let [h (jvm/host)]
+      (host/make-symlink! h (str root "/link") "a.txt")
+      (let [with-link (enriched-snap+hash root h)]
+        (host/remove-file! h (str root "/link"))
+        (host/make-symlink! h (str root "/link") "elsewhere")
+        (let [retargeted (enriched-snap+hash root h)]
+          (is (not= (:hash with-link) (:hash retargeted))
+              "retargeting a symlink (no bytes involved at all) must still move the aggregate"))))))
+
+(deftest merkle-hash-empty-dir-is-stable
+  (with-tmp-tree [root]
+    (.mkdir (java.io.File. root "empty"))
+    (let [h (jvm/host)]
+      (is (= (:hash (fs/get-entry (:snap (enriched-snap+hash root h)) "empty"))
+             (:hash (fs/get-entry (:snap (enriched-snap+hash root h)) "empty")))))))
+
+(deftest merkle-hash-throws-when-a-file-lacks-hash-attrs
+  (with-tmp-tree [root]
+    (spit (str root "/a.txt") "hello")
+    (let [h (jvm/host)
+          snap (fs/snapshot root {:host h})] ; no with-attrs — no :hash on a.txt
+      (is (thrown? clojure.lang.ExceptionInfo (fs/merkle-hash snap {:host h}))))))
+
+;; ---------------------------------------------------------------------
 ;; rm :verify :bytes (art/corevector-fs#5, slice 3/3 of hash attrs)
 
 (deftest apply-rm-verify-bytes-succeeds-when-content-still-matches

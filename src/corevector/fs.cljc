@@ -146,6 +146,88 @@
       (reduce-kv (fn [s path h] (update s path assoc :hash h)) snap path->hash))))
 
 ;; ---------------------------------------------------------------------
+;; merkle-hash: bottom-up subtree content digest (art/corevector-fs#6,
+;; slice 3) — fs/reconcile (slice 4) uses per-subtree :hash equality
+;; between two merkle-hash'd snapshots to skip already-identical subtrees
+;; without walking them file-by-file.
+
+(defn- children-by-parent
+  "`{parent-path -> [child-path ...]}` (basename-sorted for free — `snap`
+  is a sorted-map, and same-parent paths differ only in their shared
+  prefix's suffix, so path order is basename order within one parent).
+  `\"\"` is a valid key here too: the snapshot root's own direct
+  children (`fs/snapshot` never assigns the root itself a key)."
+  [snap]
+  (reduce (fn [acc [path _]] (update acc (plan/parent-path path) (fnil conj []) path))
+          {}
+          (entries snap)))
+
+(defn- merkle-child-token
+  "The content this child contributes to its parent's blob: a `:file`'s
+  own `:hash` (from `with-attrs` — throws if missing, so a stale/partial
+  hash never silently produces a wrong aggregate), a `:symlink`'s literal
+  `:target` (its whole \"content\", no digest needed), or a `:dir`'s own
+  just-computed aggregate `:hash` (processing order guarantees it's
+  already there — see `merkle-hash`). `:other` has no defined content to
+  digest — out of scope, throws."
+  [entry]
+  (case (:type entry)
+    :file (or (:hash entry)
+              (throw (ex-info "fs/merkle-hash: :file entry missing :hash — run fs/with-attrs first"
+                               {:entry entry})))
+    :symlink (:target entry)
+    :dir (or (:hash entry)
+             (throw (ex-info "fs/merkle-hash: internal error, directory hashed out of order"
+                              {:entry entry})))
+    (throw (ex-info "fs/merkle-hash: entry :type has no defined content digest" {:entry entry}))))
+
+(defn- merkle-blob
+  "Canonical string for `parent`'s direct children (already-hashed, read
+  live off `snap`, not off whatever was captured before descendants got
+  their own `:hash` merged in): `basename` and `:type` guard against two
+  structurally-different subtrees colliding on the same combined
+  children-hash string; \\0/\\1 separators are collision-safe against
+  basenames themselves — POSIX basenames can't contain a NUL byte."
+  [snap parent children]
+  (->> children
+       (map (fn [path]
+              (let [entry (get snap path)
+                    basename (if (= parent "") path (subs path (inc (count parent))))]
+                (str basename " " (name (:type entry)) " " (merkle-child-token entry)))))
+       (interpose "") (apply str)))
+
+(defn- dir-paths-depth-desc [snap]
+  (->> (entries snap)
+       (filter (fn [[_ e]] (= :dir (:type e))))
+       (map first)
+       (sort-by #(- (count (filter (fn [c] (= c \/)) %))))))
+
+(defn merkle-hash
+  "Bottom-up content digest of every directory in `snap` (which must
+  already be `with-attrs`-enriched — every `:file` entry needs a `:hash`,
+  see `merkle-child-token`): returns `{:snap :hash}`, `:snap` with a
+  `:hash` merged onto every `:dir` entry too (recursively combining that
+  directory's children — see `merkle-blob`/`merkle-child-token`, so two
+  subtrees produce the same `:hash` iff their entire recursive content,
+  names and structure included, matches), and `:hash` the same aggregate
+  for the snapshot root itself (which has no entry of its own to merge
+  onto — `fs/snapshot` never assigns the root a key).
+
+  `opts`: `{:host :alg}` — `:alg` defaults `:blake3`, same as
+  `with-attrs`. `host` is used only for the combining digest calls
+  (`host/hash-string` on each directory's already-known children — never
+  rereads a file's bytes a second time), not for any stat/IO of its own."
+  [snap {:keys [host alg] :or {alg :blake3}}]
+  (let [host (or host (throw (ex-info "fs/merkle-hash requires :host in opts" {})))
+        by-parent (children-by-parent snap)
+        hash-dir (fn [s dir-path]
+                   (let [blob (merkle-blob s dir-path (get by-parent dir-path))]
+                     (update s dir-path assoc :hash (host/hash-string host blob alg))))
+        snap' (reduce hash-dir snap (dir-paths-depth-desc snap))
+        root-blob (merkle-blob snap' "" (get by-parent ""))]
+    {:snap snap' :hash (host/hash-string host root-blob alg)}))
+
+;; ---------------------------------------------------------------------
 ;; value editors (re-exported from corevector.fs.editor — art/corevector-fs#6,
 ;; charter decision 9): pure snapshot-value -> snapshot-value edits, no
 ;; plan/apply cycle. See that namespace's docstring for the intent-log
