@@ -145,6 +145,10 @@
     nil)
 
   (capabilities [_]
+    ;; art/corevector-fs#4: verified on Babashka too, not just JVM Clojure
+    ;; — same values, no bb-specific gap. bb's FileChannel/force and
+    ;; java.nio.file class set match the JVM's exactly (it IS a JVM), so
+    ;; :durability-max stays :barrier rather than degrading to :fsync.
     {:durability-max :barrier
      :folding-tier :probe   ; case-fold behavior varies per mounted volume; must
                              ; be probed (charter decision 12's :case :auto), not

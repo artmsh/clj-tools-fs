@@ -101,6 +101,23 @@
                    (fs/apply! root [(fs/write "a.txt" "x")] {:host h :durability :barrier})))
       (is (empty? (fs/entries (fs/snapshot root {:host h})))))))
 
+(deftest apply-honors-barrier-durability
+  ;; art/corevector-fs#4: this file is shared verbatim by `clojure -M:test`
+  ;; and `bb test` — bb is a JVM and exposes the same java.nio.file /
+  ;; FileChannel classes this adapter is built on, so there is no separate
+  ;; bb host adapter to write. This test is the concrete verification that
+  ;; :barrier (fsync-file! + fsync-dir!, corevector.fs.host.jvm's
+  ;; apply-durability!) actually runs clean under whichever runtime loads
+  ;; this file, not just :fsync (already exercised implicitly — it's
+  ;; apply!'s default — by every other test in this file).
+  (with-tmp-tree [root]
+    (let [h (jvm/host)
+          opts {:host h :durability :barrier}]
+      (is (= :barrier (:durability-max (fs/host-capabilities h))))
+      (let [result (fs/apply! root [(fs/mkdir "sub") (fs/write "sub/a.txt" "durable")] opts)]
+        (is (= :ok (:status result)))
+        (is (= "durable" (slurp (str root "/sub/a.txt"))))))))
+
 (deftest select-over-a-real-tree
   (with-tmp-tree [root]
     (.mkdir (java.io.File. root "photos"))
