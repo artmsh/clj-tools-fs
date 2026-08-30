@@ -11,6 +11,7 @@
   which is what lets this whole namespace load and run unmodified on JVM
   Clojure, Babashka, and clz."
   (:require [corevector.fs.host :as host]
+            [corevector.fs.journal :as journal]
             [corevector.fs.plan :as plan]
             [corevector.fs.selector :as selector]))
 
@@ -118,42 +119,134 @@
     :copy (host/copy-file! h (abs (:from op)) (abs (:to op)) durability)
     :mv (host/rename! h (abs (:from op)) (abs (:to op)))))
 
+(defn- run-remaining!
+  "Shared core loop for `apply!` and `recover!`. `plan` is already
+  canonical-ordered; `start-index` is where to resume (0 for a fresh
+  `apply!`). When `journal-path` is given, appends a `:done` record right
+  after each op succeeds — the fsync'd op-boundary write the journal
+  format promises — *before* recurring, so an interruption (crash,
+  exception) after op i's syscall but before op i+1's leaves the journal
+  showing exactly `i` done, never more.
+
+  Deliberately no try/finally around this: an exception here (a genuinely
+  unexpected host error, or a crash-injection test) unwinds straight out
+  without releasing the journal lock or writing `:end` — leaving the same
+  on-disk signature a real process death would, which is what `recover!`
+  is for. `apply!`/`recover!` themselves only release the lock on the
+  ordinary `:ok`/`:aborted` return paths, below."
+  [h abs plan start-index already-completed durability journal-path]
+  (loop [remaining (drop start-index plan), idx start-index, completed already-completed]
+    (if (empty? remaining)
+      {:status :ok :completed completed}
+      (let [op (first remaining)
+            bad-clause (some #(when-not (live-clause-holds? h abs %) %) (:pre op))]
+        (if bad-clause
+          {:status :aborted :completed completed :remaining (vec remaining)
+           :failure {:op op :clause bad-clause}}
+          (do
+            (execute-op! h abs op durability)
+            (when journal-path (journal/write-done! h journal-path idx durability))
+            (recur (rest remaining) (inc idx) (conj completed op))))))))
+
+(defn- validate-durability! [h durability]
+  (let [max-durability (:durability-max (host/capabilities h))]
+    (when (> (durability-rank durability) (durability-rank max-durability))
+      (throw (ex-info "fs/apply!: requested durability exceeds host max"
+                       {:requested durability :host-max max-durability})))))
+
 (defn apply!
   "Execute `plan` (canonical order) for real, against `root` + `(:host
   opts)`. Preconditioned: every op's `:pre` is re-stat'd live, immediately
   before that op's syscall — not just once up front — so drift since any
   earlier `snapshot`/`check` aborts the plan at exactly the op that hit it,
   leaving everything before it applied and everything from it on
-  untouched. No journal yet (wave 2): recovering from an `:aborted` result
-  is the caller's job — re-`snapshot`, re-`plan`, re-`apply!` (charter
-  decision 4's convergence semantics: a completed plan re-plans to `[]`).
+  untouched.
 
-  Single-writer advisory: nothing here takes a lock (wave 2).
+  `opts :journal path` (optional, wave 2, art/corevector-fs#5): journal
+  `plan` to `path` (which must live outside `root` — see
+  `corevector.fs.journal`'s docstring) and take its advisory lockfile for
+  the duration, refusing (throwing) if another live writer already holds
+  it. Without `:journal`, behaves exactly as before: no lock, no journal,
+  and an interrupted plan's recovery is the caller's job (re-`snapshot`,
+  re-`plan`, re-`apply!` — charter decision 4's convergence semantics, a
+  completed plan re-plans to `[]`). With it, an interrupted `apply!` is
+  recovered with `fs/recover!` instead — see its docstring; the lock and
+  `:end` record are only written on this call's own `:ok`/`:aborted`
+  return, never on an exception, so a real crash leaves both the lock and
+  the journal exactly where `recover!` expects to find them.
 
-  `opts`: `{:host host-impl :durability :none|:fsync|:barrier}`,
-  `:durability` defaults to `:fsync`. Throws immediately, before any IO, if
-  `:durability` exceeds `(:durability-max (host/capabilities host))`.
+  `opts`: `{:host host-impl :durability :none|:fsync|:barrier :journal
+  path :lock-stale-ms n}`. `:durability` defaults to `:fsync`, applied to
+  both data ops and journal writes alike. `:lock-stale-ms` defaults to
+  `corevector.fs.journal/default-stale-ms`. Throws immediately, before any
+  IO, if `:durability` exceeds `(:durability-max (host/capabilities
+  host))`.
 
   Returns `{:status :ok :completed [...]}` or `{:status :aborted :completed
   [...] :remaining [...] :failure {:op :clause}}`."
   [root plan opts]
   (let [h (or (:host opts) (throw (ex-info "fs/apply! requires :host in opts" {:opts opts})))
         durability (:durability opts :fsync)
-        max-durability (:durability-max (host/capabilities h))]
-    (when (> (durability-rank durability) (durability-rank max-durability))
-      (throw (ex-info "fs/apply!: requested durability exceeds host max"
-                       {:requested durability :host-max max-durability})))
-    (let [abs (fn [p] (str root "/" p))]
-      (loop [remaining (plan/canonical-order plan), completed []]
-        (if (empty? remaining)
-          {:status :ok :completed completed}
-          (let [op (first remaining)
-                bad-clause (some #(when-not (live-clause-holds? h abs %) %) (:pre op))]
-            (if bad-clause
-              {:status :aborted :completed completed :remaining remaining
-               :failure {:op op :clause bad-clause}}
-              (do
-                (execute-op! h abs op durability)
-                (recur (rest remaining) (conj completed op))))))))))
+        journal-path (:journal opts)
+        abs (fn [p] (str root "/" p))
+        ordered (plan/canonical-order plan)]
+    (validate-durability! h durability)
+    (if journal-path
+      (do
+        (journal/acquire-lock! h journal-path (:lock-stale-ms opts journal/default-stale-ms))
+        (journal/write-begin! h journal-path ordered durability)
+        (let [result (run-remaining! h abs ordered 0 [] durability journal-path)]
+          (when (= :ok (:status result)) (journal/write-end! h journal-path durability))
+          (journal/release-lock! h journal-path)
+          result))
+      (run-remaining! h abs ordered 0 [] durability nil))))
+
+(defn recover!
+  "Idempotent convergence replay after an `apply!` that journaled to
+  `(:journal opts)` was interrupted — crashed, killed, or threw — before
+  reaching `:ok`/`:aborted`. Reads the journal to learn both the plan that
+  was running and exactly which op-boundary `:done` records landed, then
+  resumes `run-remaining!` at the first op that has none: already-`:done`
+  ops are never re-executed, because the journal — not re-checking
+  preconditions and guessing which failures mean \"already did this\" vs.
+  \"someone else changed it\" — is the source of truth for what already
+  ran (art/corevector-fs#5).
+
+  Calling `recover!` when there's nothing to recover is always safe:
+  `{:status :nothing-to-recover}` if `path` has no journal (or no
+  `:begin` record — also reaps a stale lock left by a crash between lock-
+  acquire and that first write, see `corevector.fs.journal/reap-stale-lock!`),
+  `{:status :already-complete}` if the journal already has an `:end`
+  record (the interrupted `apply!` actually finished, or `recover!` itself
+  already ran). Otherwise takes over the lock (stealing it only if
+  provably stale — a live writer's lock is refused, same as `apply!`) and
+  returns the same `{:status :ok|:aborted ...}` shape `apply!` does.
+
+  `opts`: `{:host host-impl :journal path :durability ... :lock-stale-ms
+  n}` — `:journal` is required; `:durability` is applied to the remaining
+  ops and to the journal's own `:end` record, defaulting to `:fsync`."
+  [root opts]
+  (let [h (or (:host opts) (throw (ex-info "fs/recover! requires :host in opts" {:opts opts})))
+        journal-path (or (:journal opts) (throw (ex-info "fs/recover! requires :journal in opts" {:opts opts})))
+        durability (:durability opts :fsync)
+        stale-ms (:lock-stale-ms opts journal/default-stale-ms)
+        state (journal/journal-state h journal-path)]
+    (validate-durability! h durability)
+    (cond
+      (nil? state)
+      (do (journal/reap-stale-lock! h journal-path stale-ms) {:status :nothing-to-recover})
+
+      (:done? state)
+      {:status :already-complete}
+
+      :else
+      (let [{:keys [plan completed-count]} state
+            abs (fn [p] (str root "/" p))]
+        (journal/acquire-lock! h journal-path stale-ms)
+        (let [already-completed (vec (take completed-count plan))
+              result (run-remaining! h abs plan completed-count already-completed durability journal-path)]
+          (when (= :ok (:status result)) (journal/write-end! h journal-path durability))
+          (journal/release-lock! h journal-path)
+          result)))))
 
 (defn host-capabilities [h] (host/capabilities h))

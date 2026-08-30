@@ -144,6 +144,46 @@
       (write-bytes-durably! (->path to) content durability))
     nil)
 
+  (read-file [_ path]
+    (try
+      (String. (Files/readAllBytes (->path path)) "UTF-8")
+      (catch java.nio.file.NoSuchFileException _ nil)))
+
+  (append-file! [_ path line durability]
+    (let [p (->path path)]
+      (with-open [ch (Files/newByteChannel p (into-array StandardOpenOption
+                                                           [StandardOpenOption/CREATE
+                                                            StandardOpenOption/APPEND
+                                                            StandardOpenOption/WRITE]))]
+        (.write ^java.nio.channels.FileChannel ch (java.nio.ByteBuffer/wrap (.getBytes ^String line "UTF-8"))))
+      (apply-durability! p durability))
+    nil)
+
+  (create-file! [_ path content]
+    (let [p (->path path)]
+      (with-open [ch (Files/newByteChannel p (into-array StandardOpenOption
+                                                           [StandardOpenOption/CREATE_NEW
+                                                            StandardOpenOption/WRITE]))]
+        (.write ^java.nio.channels.FileChannel ch (java.nio.ByteBuffer/wrap (.getBytes ^String content "UTF-8"))))
+      (fsync-file! p))
+    nil)
+
+  (process-id [_]
+    (str (.pid (java.lang.ProcessHandle/current))))
+
+  (now-ms [_]
+    (System/currentTimeMillis))
+
+  (process-alive? [_ pid]
+    (try
+      (let [opt (java.lang.ProcessHandle/of (Long/parseLong (str pid)))]
+        (if (.isPresent opt)
+          (.isAlive ^java.lang.ProcessHandle (.get opt))
+          false))
+      ;; can't determine liveness (bad pid string, JVM/OS quirk): assume
+      ;; alive per this method's documented default — see host.cljc.
+      (catch Throwable _ true)))
+
   (capabilities [_]
     ;; art/corevector-fs#4: verified on Babashka too, not just JVM Clojure
     ;; — same values, no bb-specific gap. bb's FileChannel/force and
