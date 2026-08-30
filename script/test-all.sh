@@ -27,6 +27,7 @@ echo "── clz ─────────────────────
 clz_out=$(clz -L src -L test test \
   test/corevector/fs/selector_test.cljc \
   test/corevector/fs/plan_test.cljc \
+  test/corevector/fs/journal_test.cljc \
   test/corevector/fs/replay_test.cljc 2>&1) || fail=1
 echo "$clz_out" | tail -4
 if ! echo "$clz_out" | grep -Eq '^Ran [1-9][0-9]* tests\.$' ||

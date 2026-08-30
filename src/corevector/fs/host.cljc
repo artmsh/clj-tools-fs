@@ -63,5 +63,40 @@
     tmp+durability+rename discipline as `write-file!`. Throws if `to`
     already exists.")
 
+  (read-file [host path]
+    "Full UTF-8 string content of `path`, or nil if nothing exists there.
+    Wave 2 (art/corevector-fs#5): backs journal replay and lock inspection
+    — not part of the plan-algebra data path, which never reads content.")
+
+  (append-file! [host path line durability]
+    "Append string `line` to `path` (creating it if absent) and apply
+    `durability` to the write, same enum as `write-file!`. Unlike
+    `write-file!`, no-replace does not apply — this is the journal's one
+    genuinely-append primitive, not a create.")
+
+  (create-file! [host path content]
+    "Atomically create `path` with string `content` (UTF-8), O_EXCL: throws
+    if `path` already exists. Fsync'd unconditionally (lockfiles are small
+    and this is the one write whose durability isn't caller-tunable) — used
+    for the advisory per-journal lockfile, never plan data.")
+
+  (process-id [host]
+    "A string identifying this OS process, best-effort — used only as the
+    `:pid` written into a lockfile for staleness diagnosis, never for
+    anything security-sensitive.")
+
+  (now-ms [host]
+    "Current wall-clock time, epoch milliseconds — used for lockfile
+    `:ts`/age, nowhere else.")
+
+  (process-alive? [host pid]
+    "Best-effort: is a process identified by `pid` (a `process-id` string)
+    still running? Used only to help decide whether a lockfile is stale.
+    Must default to `true` (\"assume alive\", i.e. *not* stale by this
+    signal) whenever liveness can't be determined — a false negative here
+    would let a live writer's lock be stolen out from under it, exactly
+    what the advisory lock exists to prevent; a false positive only delays
+    reclaiming a dead one, which the age-based signal still catches.")
+
   (capabilities [host]
     "This host's `corevector.fs/host-capabilities` map."))

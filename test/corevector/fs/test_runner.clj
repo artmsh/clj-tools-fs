@@ -11,12 +11,14 @@
   (:require [clojure.test :as t]
             corevector.fs.selector-test
             corevector.fs.plan-test
+            corevector.fs.journal-test
             corevector.fs.replay-test
             corevector.fs.host.jvm-test))
 
 (def suites
   ['corevector.fs.selector-test
    'corevector.fs.plan-test
+   'corevector.fs.journal-test
    'corevector.fs.replay-test
    'corevector.fs.host.jvm-test])
 

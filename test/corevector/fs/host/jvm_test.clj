@@ -5,7 +5,11 @@
   lives outside the portable `.cljc` core and its own test files."
   (:require [clojure.test :refer [deftest is testing]]
             [corevector.fs :as fs]
-            [corevector.fs.host.jvm :as jvm]))
+            [corevector.fs.host :as host]
+            [corevector.fs.host.jvm :as jvm]
+            [corevector.fs.journal :as journal]
+            [corevector.fs.oracle-gen :as og]
+            [corevector.fs.plan :as plan]))
 
 (defn- tmp-dir! []
   (str (java.nio.file.Files/createTempDirectory
@@ -96,6 +100,12 @@
               (rename! [_ f t] (corevector.fs.host/rename! (jvm/host) f t))
               (write-file! [_ p c d] (corevector.fs.host/write-file! (jvm/host) p c d))
               (copy-file! [_ f t d] (corevector.fs.host/copy-file! (jvm/host) f t d))
+              (read-file [_ p] (corevector.fs.host/read-file (jvm/host) p))
+              (append-file! [_ p l d] (corevector.fs.host/append-file! (jvm/host) p l d))
+              (create-file! [_ p c] (corevector.fs.host/create-file! (jvm/host) p c))
+              (process-id [_] (corevector.fs.host/process-id (jvm/host)))
+              (now-ms [_] (corevector.fs.host/now-ms (jvm/host)))
+              (process-alive? [_ pid] (corevector.fs.host/process-alive? (jvm/host) pid))
               (capabilities [_] {:durability-max :none :folding-tier :probe :watch-tier :poll :hash-algs #{}}))]
       (is (thrown? clojure.lang.ExceptionInfo
                    (fs/apply! root [(fs/write "a.txt" "x")] {:host h :durability :barrier})))
@@ -125,3 +135,150 @@
     (spit (str root "/photos/b.txt") "x")
     (let [snap (fs/snapshot root {:host (jvm/host)})]
       (is (= ["photos/a.jpg"] (map first (fs/select snap [:glob "**/*.jpg"])))))))
+
+;; ---------------------------------------------------------------------
+;; wave 2 (art/corevector-fs#5): journal, recover!, lock
+
+(defn- journal-path-for [root] (str root ".journal"))
+
+(defn- delete-journal-files! [journal-path]
+  (doseq [f [journal-path (journal/lock-path journal-path)]]
+    (.delete (java.io.File. ^String f))))
+
+(defmacro with-tmp-tree+journal [[root-sym journal-sym] & body]
+  `(with-tmp-tree [~root-sym]
+     (let [~journal-sym (journal-path-for ~root-sym)]
+       (try ~@body (finally (delete-journal-files! ~journal-sym))))))
+
+(deftest apply-with-journal-writes-full-record-set-and-releases-lock
+  (with-tmp-tree+journal [root journal-path]
+    (let [h (jvm/host)
+          result (fs/apply! root [(fs/mkdir "sub") (fs/write "sub/a.txt" "hi")]
+                             {:host h :journal journal-path})]
+      (is (= :ok (:status result)))
+      (let [state (journal/journal-state h journal-path)]
+        (is (true? (:done? state)))
+        (is (= 2 (:completed-count state))))
+      ;; the lock is released on a clean return — a subsequent apply! (or
+      ;; recover!) against the same journal must not be refused
+      (is (nil? (host/read-file h (journal/lock-path journal-path)))))))
+
+(deftest apply-with-journal-refuses-concurrent-live-lock
+  (with-tmp-tree+journal [root journal-path]
+    (let [h (jvm/host)]
+      (journal/acquire-lock! h journal-path) ; simulate another writer already in flight
+      (is (thrown-with-msg? Exception #"live writer"
+                             (fs/apply! root [(fs/mkdir "sub")] {:host h :journal journal-path})))
+      ;; refused before any IO: nothing got created
+      (is (nil? (fs/get-entry (fs/snapshot root {:host h}) "sub"))))))
+
+(deftest recover-nothing-to-recover-without-journal
+  (with-tmp-tree+journal [root journal-path]
+    (is (= {:status :nothing-to-recover} (fs/recover! root {:host (jvm/host) :journal journal-path})))))
+
+(deftest recover-nothing-to-recover-reaps-a-stale-orphaned-lock
+  ;; the narrow crash window between acquire-lock! and the first
+  ;; write-begin! (see journal.cljc's reap-stale-lock! docstring): no
+  ;; journal exists, but a lock does — recover! must still clean it up.
+  (with-tmp-tree+journal [root journal-path]
+    (let [h (jvm/host)]
+      (journal/acquire-lock! h journal-path 0) ; stale-ms 0: instantly stale
+      (fs/recover! root {:host h :journal journal-path :lock-stale-ms 0})
+      (is (nil? (host/read-file h (journal/lock-path journal-path)))))))
+
+(deftest recover-already-complete-is-idempotent
+  (with-tmp-tree+journal [root journal-path]
+    (let [h (jvm/host)]
+      (fs/apply! root [(fs/mkdir "sub")] {:host h :journal journal-path})
+      (is (= {:status :already-complete} (fs/recover! root {:host h :journal journal-path}))))))
+
+(defn- materialize! [h root snap file-content]
+  (doseq [[path entry] snap]
+    (case (:type entry)
+      :dir (host/make-dir! h (str root "/" path))
+      :file (host/write-file! h (str root "/" path) (get file-content path) :fsync))))
+
+(defn- crashing-host
+  "Wraps real host `h`: the `(inc crash-at)`-th call to any of the six
+  mutating primitives `apply!`'s `execute-op!` dispatches to throws
+  instead of forwarding — simulating the process dying *before* that op's
+  syscall runs, so ops `0..crash-at-1` are durably done (real effect +
+  journaled `:done`) and op `crash-at` never started. Journal/lock
+  bookkeeping (append-file!/create-file!/etc.) is never intercepted: only
+  the op-boundary itself is where a real kill -9 would land."
+  [h crash-at]
+  (let [calls (atom 0)
+        maybe-crash! (fn []
+                        (when (= (swap! calls inc) (inc crash-at))
+                          (throw (ex-info "simulated crash" {:crash-at crash-at}))))]
+    (reify host/Host
+      (lstat [_ p] (host/lstat h p))
+      (list-dir [_ p] (host/list-dir h p))
+      (realpath [_ p] (host/realpath h p))
+      (read-link [_ p] (host/read-link h p))
+      (make-dir! [_ p] (maybe-crash!) (host/make-dir! h p))
+      (remove-dir! [_ p] (maybe-crash!) (host/remove-dir! h p))
+      (remove-file! [_ p] (maybe-crash!) (host/remove-file! h p))
+      (rename! [_ f t] (maybe-crash!) (host/rename! h f t))
+      (write-file! [_ p c d] (maybe-crash!) (host/write-file! h p c d))
+      (copy-file! [_ f t d] (maybe-crash!) (host/copy-file! h f t d))
+      (read-file [_ p] (host/read-file h p))
+      (append-file! [_ p l d] (host/append-file! h p l d))
+      (create-file! [_ p c] (host/create-file! h p c))
+      (process-id [_] (host/process-id h))
+      (now-ms [_] (host/now-ms h))
+      (process-alive? [_ p] (host/process-alive? h p))
+      (capabilities [_] (host/capabilities h)))))
+
+(deftest recover-converges-after-crash-at-every-op-boundary
+  ;; art/corevector-fs#5 exit criterion: crash-injection, every op
+  ;; boundary, generative. Generated (not hand-written) plans via the same
+  ;; portable PRNG oracle-gen the JVM oracle-runner and clz/bb replay-test
+  ;; both trust; for each seed, kill mid-plan at every boundary and check
+  ;; `recover!` converges to exactly what an uninterrupted `apply!` +
+  ;; re-snapshot would (`simulate`'s equivalence, projected the same way
+  ;; the oracle does). No test.check here — plain seed iteration — so this
+  ;; runs under `bb test` too, per the issue's exit criterion.
+  (doseq [seed (range 300 320)]
+    (let [{:keys [snapshot plan file-content]} (og/gen-case seed)
+          ordered (plan/canonical-order plan)
+          n (count ordered)]
+      (doseq [crash-at (range n)]
+        (with-tmp-tree+journal [root journal-path]
+          (let [real (jvm/host)]
+            (materialize! real root snapshot file-content)
+            (is (thrown? Exception
+                         (fs/apply! root plan {:host (crashing-host real crash-at) :journal journal-path}))
+                (str "seed " seed " crash-at " crash-at))
+            ;; recovery runs as a fresh process would: a plain, non-crashing
+            ;; host. :lock-stale-ms 0 stands in for process-alive?'s pid
+            ;; check, which an in-process crash simulation can't exercise
+            ;; honestly (the "crashed" and "recovering" calls share this
+            ;; JVM's real pid) — a real crash+restart gets a different pid
+            ;; for free; lock staleness by pid is covered directly in
+            ;; corevector.fs.journal-test instead.
+            (let [result (fs/recover! root {:host real :journal journal-path :lock-stale-ms 0})]
+              (is (= :ok (:status result)) (str "seed " seed " crash-at " crash-at " -> " result))
+              (is (= (og/project (plan/simulate snapshot plan))
+                     (og/project (fs/snapshot root {:host real})))
+                  (str "seed " seed " crash-at " crash-at)))))))))
+
+(deftest recover-steals-lock-of-genuinely-dead-pid-via-default-stale-ms
+  ;; The crash-injection suite above always uses :lock-stale-ms 0, so it
+  ;; never exercises the default stale-ms path, where process-alive? is
+  ;; the *only* thing standing between a dead writer's lock and recovery
+  ;; proceeding. journal-test covers that logic against a fake host;
+  ;; this covers JvmHost's real ProcessHandle-based process-alive? against
+  ;; an actually-exited process, with a fresh lock timestamp (so the age
+  ;; clause of lock-stale? can't be what lets this pass).
+  (with-tmp-tree+journal [root journal-path]
+    (let [h (jvm/host)
+          dead-proc (.start (ProcessBuilder. ^"[Ljava.lang.String;" (into-array String ["/bin/sh" "-c" "exit 0"])))
+          dead-pid (str (.pid dead-proc))]
+      (.waitFor dead-proc)
+      (is (false? (host/process-alive? h dead-pid)))
+      (host/create-file! h (journal/lock-path journal-path)
+                          (pr-str {:pid dead-pid :ts (host/now-ms h)}))
+      (let [result (fs/recover! root {:host h :journal journal-path})] ; default stale-ms
+        (is (= {:status :nothing-to-recover} result))
+        (is (nil? (host/read-file h (journal/lock-path journal-path))))))))
