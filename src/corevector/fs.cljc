@@ -193,8 +193,8 @@
        (map (fn [path]
               (let [entry (get snap path)
                     basename (if (= parent "") path (subs path (inc (count parent))))]
-                (str basename " " (name (:type entry)) " " (merkle-child-token entry)))))
-       (interpose "") (apply str)))
+                (str basename "\u0000" (name (:type entry)) "\u0000" (merkle-child-token entry)))))
+       (interpose "\u0001") (apply str)))
 
 (defn- dir-paths-depth-desc [snap]
   (->> (entries snap)
