@@ -53,21 +53,20 @@
     (is (converges? snap0 plan desired))))
 
 (deftest write-content-overwrite-survives-an-unrelated-deeper-removal
-  ;; Regression: plan/canonical-order sorts :rm/:rmdir ops depth-descending
-  ;; *within their own original index slots* — an unrelated removal deeper
-  ;; than this overwrite's own `rm d/a.txt` (here, `d/sub/b.txt`, dropped
-  ;; from `desired` alongside the overwrite) could previously land in an
-  ;; earlier removal slot than `rm d/a.txt`, pushing that rm past the
-  ;; `write d/a.txt` right after it in the assembled ops. plan-diff now
-  ;; pre-partitions removals -> mkdirs -> others before canonical-order
-  ;; ever sees the plan (same trick it already used for mkdirs), so every
-  ;; removal precedes every same-path create regardless of depth-sorting
-  ;; among an unrelated sibling.
+  ;; Regression: `canonical-order` sorts :rm/:rmdir ops depth-descending,
+  ;; and used to do it across the whole plan — so an unrelated removal
+  ;; deeper than this overwrite's own `rm d/a.txt` (here, `d/sub/b.txt`,
+  ;; dropped from `desired` alongside the overwrite) could take the earlier
+  ;; removal slot and push `rm d/a.txt` past the `write d/a.txt` that has
+  ;; to follow it. Two things keep that from happening now: `plan/schedule`
+  ;; emits the rm/write pair adjacently (it places each op only once its
+  ;; own `:pre` holds), and `canonical-order` only ever reorders *adjacent*
+  ;; same-kind ops, so no removal crosses a create in between.
   (let [desired (-> snap0
                      (editor/write-content "d/a.txt" "new content")
                      (dissoc "d/sub/b.txt"))
         plan (differ/plan-diff snap0 desired)]
-    (is (= [(plan/rm "d/sub/b.txt") (plan/rm "d/a.txt") (plan/write "d/a.txt" "new content")]
+    (is (= [(plan/rm "d/a.txt") (plan/write "d/a.txt" "new content") (plan/rm "d/sub/b.txt")]
            plan))
     (is (converges? snap0 plan desired))))
 
@@ -207,6 +206,37 @@
     (is (= [] (differ/warnings plan)))
     (is (converges? snap0 plan desired))))
 
+(deftest reusing-a-moved-from-path-as-a-write-target-converges
+  ;; art/corevector-fs#22, reproducer 1. `move a c` vacates "a", then two
+  ;; `write-content a ...` intents reoccupy it (the second overwriting the
+  ;; first). `consume-intents` emits a correct order — mv, write, rm,
+  ;; write — but `plan-diff` used to hoist *every* removal to the front
+  ;; unconditionally, putting `rm a` ahead of the `mv a c` whose own
+  ;; precondition needs "a" still present.
+  (let [old (sorted-map "a" (dir-e))
+        desired (-> old
+                    (editor/move "a" "c")
+                    (editor/write-content "a" "content1")
+                    (editor/write-content "a" "content2"))
+        plan (differ/plan-diff old desired)]
+    (is (= [] (differ/warnings plan)))
+    (is (converges? old plan desired))))
+
+(deftest an-implied-parent-another-op-will-create-is-not-mkdir-ed
+  ;; art/corevector-fs#22, reproducer 2. `mv e a` makes "a" a directory,
+  ;; so `write a/b` needs no implied `mkdir a` — but `plan/implied-mkdirs`
+  ;; asked only whether "a" was a dir in `old` (it was a file), and the
+  ;; `mkdir a` it synthesized has an `absent a` precondition that nothing
+  ;; in the plan can satisfy.
+  (let [old (sorted-map "a" (file-e 3) "e" (dir-e))
+        desired (-> old
+                    (editor/move "a" "d")
+                    (editor/move "e" "a")
+                    (editor/write-content "a/b" "content"))
+        plan (differ/plan-diff old desired)]
+    (is (= [] (differ/warnings plan)))
+    (is (converges? old plan desired))))
+
 ;; ---------------------------------------------------------------------
 ;; art/corevector-fs#6 exit criterion: "differ property green" —
 ;; `simulate(plan-diff(a,b))` applied to `a` ≡ `b`, generative over random
@@ -215,15 +245,15 @@
 ;; needed since `plan-diff` and `simulate` are both pure, so this runs on
 ;; every host (JVM Clojure, Babashka, clz) via this one namespace.
 ;;
-;; `differ-gen` excludes one narrower shape from this sweep — a
-;; `write-content`/`move` reusing a path an earlier `move`/`rewrite-names`
-;; in the same sequence already touched — because that shape hits a
-;; separate, still-open `plan-diff` correctness gap (op-ordering, not
-;; intent consumption): art/corevector-fs#22. The "vacate, then write"
-;; instance of that shape that *is* fixed is pinned above as its own unit
-;; test rather than swept here; see `differ-gen`'s namespace docstring for
-;; the exact boundary.
-(def ^:private property-seeds (range 2000))
+;; The sweep excludes nothing: `differ-gen` generates every sequence the
+;; `editor` fns accept, path-reuse shapes included. Those were held back
+;; while `plan-diff`'s op ordering reasoned against the *old* snapshot
+;; (art/corevector-fs#22, fixed by `plan/schedule`); the two reproducers
+;; from that issue are pinned as unit tests above.
+;;
+;; 5000 seeds, not 2000: art/corevector-fs#22's residual op-ordering failures
+;; lived at seeds 2048, 2804 — just past where the sweep used to stop.
+(def ^:private property-seeds (range 5000))
 
 (deftest plan-diff-simulate-round-trip-across-generated-edit-sequences
   (testing "simulate(plan-diff(old, desired)) converges to desired, for every generated case"
@@ -231,4 +261,9 @@
       (let [{:keys [old desired]} (dg/gen-case seed)
             plan (differ/plan-diff old desired)]
         (is (= [] (differ/warnings plan)) (str "seed " seed " warnings"))
-        (is (converges? old plan desired) (str "seed " seed " convergence"))))))
+        (is (converges? old plan desired) (str "seed " seed " convergence"))
+        ;; `check`/`simulate`/`dry-run`/`apply!` each run `canonical-order`
+        ;; over whatever plan they're handed, so a plan-diff result that
+        ;; isn't already a fixed point of it would be re-permuted (and
+        ;; possibly re-broken) downstream — see `plan/schedule`.
+        (is (= plan (plan/canonical-order plan)) (str "seed " seed " canonical fixed point"))))))

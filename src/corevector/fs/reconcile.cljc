@@ -204,12 +204,10 @@
           (reduce (fn [acc p] (process-path acc src-root protect? extraneous same p (get src-f p) (get dst-snap p)))
                    {:ops [] :warnings []}
                    candidate-paths)
-          implied (plan/implied-mkdirs ops dst-snap)
-          combined (into ops implied)
-          removals (vec (filter #(#{:rm :rmdir} (:op %)) combined))
-          mkdirs (vec (filter #(= :mkdir (:op %)) combined))
-          others (vec (remove #(#{:rm :rmdir :mkdir} (:op %)) combined))
-          fused (plan/fuse (plan/canonical-order (into removals (into mkdirs others))))]
+          ;; op ordering: see `plan/schedule` (art/corevector-fs#22) —
+          ;; the same pass `differ/plan-diff` uses, replacing this fn's
+          ;; former `implied-mkdirs` + removals/mkdirs/others partition.
+          fused (plan/fuse (plan/schedule ops dst-snap))]
       (vary-meta fused assoc ::warnings warnings))))
 
 (defn warnings

@@ -144,7 +144,10 @@
 ;; ordering hazard regression (art/corevector-fs#6 tracking comment): a
 ;; modify (rm p, external copy … p) pairing must survive an unrelated
 ;; deeper removal elsewhere in the same plan without canonical-order
-;; splitting the pair.
+;; splitting the pair. `plan/schedule` keeps the pair adjacent, and
+;; `canonical-order` only reorders adjacent same-kind ops — the deeper
+;; removals stay where they were scheduled, sorted child-before-parent
+;; among themselves.
 
 (deftest modify-pairing-survives-an-unrelated-deeper-removal
   (let [dst (-> src0
@@ -152,9 +155,9 @@
                 (assoc "d/sub/deep" (dir-e))
                 (assoc "d/sub/deep/x.txt" (file-e 1)))          ; dst-only, depth 3 — deeper removal
         plan (reconcile/reconcile src0 dst {:src-root "/src" :extraneous :delete})]
-    (is (= [(plan/rm "d/sub/deep/x.txt")
-            (plan/rmdir "d/sub/deep")
-            (plan/rm "d/a.txt")
-            (plan/copy "/src/d/a.txt" "d/a.txt" {:external? true :size 5 :hash "blake3:aaa"})]
+    (is (= [(plan/rm "d/a.txt")
+            (plan/copy "/src/d/a.txt" "d/a.txt" {:external? true :size 5 :hash "blake3:aaa"})
+            (plan/rm "d/sub/deep/x.txt")
+            (plan/rmdir "d/sub/deep")]
            plan))
     (is (converges-to? dst plan src0))))
