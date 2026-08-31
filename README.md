@@ -1,12 +1,12 @@
-# corevector-fs
+# clj-tools-fs
 
-`corevector.fs` is a tri-target filesystem query/modify DSL for Clojure: walk
+`tools.fs` is a tri-target filesystem query/modify DSL for Clojure: walk
 a subtree into an immutable sorted-map **snapshot**, query it with `subseq`
 range algebra or a compiled selector AST, and build mutations as a **plan**
 that four interpreters can run over — `check` (zero-IO conflict scan),
 `dry-run`, `simulate` (pure snapshot → snapshot, the correctness oracle), and
 `apply!` (journaled, preconditioned). See the charter for the full design and
-decision log: art/corevector-fs#1 (clj-tools-fs#1).
+decision log: art/clj-tools-fs#1 (clj-tools-fs#1).
 
 ## Hosts
 
@@ -44,7 +44,7 @@ loses a file, so `:ascii` is reported only on positive evidence that a
 non-ASCII name did *not* fold. And a directory with nothing to probe (empty,
 or no cased names) is `:unknown`, which `:auto` **throws** on rather than
 defaulting — pass an explicit `:case-mode` there. See
-`corevector.fs.folding` for the known limits, normalization included.
+`tools.fs.folding` for the known limits, normalization included.
 
 ## Crash recovery
 
@@ -69,15 +69,15 @@ record, never re-executing what already ran:
 ;;    {:status :nothing-to-recover}              no journal, or none started
 ```
 
-See `corevector.fs.journal` and `fs/apply!`/`fs/recover!`'s docstrings for the
+See `tools.fs.journal` and `fs/apply!`/`fs/recover!`'s docstrings for the
 record format, lock-staleness rules, and durability semantics.
-Art/corevector-fs#5 is the crash-injection suite backing this: every
+Art/clj-tools-fs#5 is the crash-injection suite backing this: every
 generated plan is killed at every op boundary and `recover!`'d, checked
 against `simulate`'s oracle.
 
 ## Content hashing and dedupe
 
-`corevector.fs/with-attrs` enriches a snapshot's `:file` entries with a
+`tools.fs/with-attrs` enriches a snapshot's `:file` entries with a
 content-hash `:hash` (default vendored `:blake3`, `:sha-256` selectable),
 memoized by `(alg, dev, inode, size, mtime)` so a repeat scan only
 rehashes what actually changed:
@@ -118,20 +118,20 @@ the lexically-first path to keep, deterministically, and removes the rest:
 `check` (the zero-IO scan) judges a `:hash` clause the same conservative
 way: it only passes against a snapshot that was itself put through
 `with-attrs` — an un-enriched entry has no `:hash` to compare, so the
-clause fails rather than passing on missing data. See `corevector.fs.plan`'s
-`rm` and `corevector.fs/with-attrs` docstrings for the full memoization
-and parallelism contract — art/corevector-fs#5, charter decision 7.
+clause fails rather than passing on missing data. See `tools.fs.plan`'s
+`rm` and `tools.fs/with-attrs` docstrings for the full memoization
+and parallelism contract — art/clj-tools-fs#5, charter decision 7.
 
 ## Value editors and the intent log
 
-`corevector.fs.editor`'s `move`/`rewrite-names`/`write-content` are pure
+`tools.fs.editor`'s `move`/`rewrite-names`/`write-content` are pure
 snapshot-value edits: they don't touch disk, they record *intent* (via
-`corevector.fs/intent-log`, metadata on the returned snapshot) so
+`tools.fs/intent-log`, metadata on the returned snapshot) so
 `fs/plan-diff` can later tell "renamed" from "coincidentally deleted here,
 created there" without guessing from content hashes alone.
 
 ```clojure
-(require '[corevector.fs :as fs] '[clojure.string :as str])
+(require '[tools.fs :as fs] '[clojure.string :as str])
 
 (defn- ext [path]
   (let [i (str/last-index-of path ".")]
@@ -170,23 +170,23 @@ created there" without guessing from content hashes alone.
 
 Ran against a real temp tree (`IMG_0042.jpg`, `IMG_0099.jpg`, `invoice.pdf`,
 `notes.txt`) to confirm the exact `dry-run`/`apply!`/convergence sequence
-above, art/corevector-fs#6 slice 5.
+above, art/clj-tools-fs#6 slice 5.
 
 The convergence check above isn't only spot-checked by hand:
-`corevector.fs.differ-test`'s
+`tools.fs.differ-test`'s
 `plan-diff-simulate-round-trip-across-generated-edit-sequences` sweeps
-2000 deterministic seeds (`corevector.fs.differ-gen`, portable, no
+2000 deterministic seeds (`tools.fs.differ-gen`, portable, no
 test.check — same shape as the wave-1 oracle's replay sweeps), each a
 random `move`/`rewrite-names`/`write-content` sequence against a
 synthetic tree, asserting `simulate(plan-diff(old, desired))` converges
-to `desired` with zero warnings every time — art/corevector-fs#6's
+to `desired` with zero warnings every time — art/clj-tools-fs#6's
 "differ property green" exit criterion. Building this sweep surfaced (and
 fixed) a real `consume-intents` bug: a `write-content` reoccupying a path
 an earlier `move` in the same log had vacated used to check `old` for
 whether it needed a preceding `rm`, instead of the log's own running
 state; that shape is now pinned as a dedicated regression test and stays
 in the sweep. It also surfaced a second, separate bug — op *ordering*
-rather than intent consumption (art/corevector-fs#22): `plan-diff`'s
+rather than intent consumption (art/clj-tools-fs#22): `plan-diff`'s
 removals-first reorder, and its implied-parent-mkdir pass, both reasoned
 about `old` rather than about what an earlier op in the same emitted plan
 had already done, so reusing a path an earlier `move` touched could emit a
@@ -201,12 +201,12 @@ excludes no legal edit sequence at all.
 `fs/reconcile` is a *two-tree* diff — `(src-snap, dst-snap, opts) -> plan`
 that makes `dst` structurally match `src` — unlike `plan-diff`'s one-tree
 before/after. No rename-detection: a path missing on one side is always a
-plain create or delete. See `corevector.fs.reconcile`'s namespace docstring
+plain create or delete. See `tools.fs.reconcile`'s namespace docstring
 for the full `opts` contract (`:same` projection ladder, `:filter`,
 `:protect`, `:extraneous`, Merkle-clean subtree skip, type-change warnings).
 
 ```clojure
-(require '[corevector.fs :as fs])
+(require '[tools.fs :as fs])
 
 (def src-snap (fs/with-attrs (fs/snapshot "/Users/art/notes" {:host h})
                               {:host h :root "/Users/art/notes"}))
@@ -237,12 +237,12 @@ for the full `opts` contract (`:same` projection ladder, `:filter`,
 ;; cheap on a mostly-unchanged tree.
 
 (fs/apply! "/Volumes/backup/notes" plan
-           {:host h :journal "/Volumes/backup/.corevector-fs-journal"})
+           {:host h :journal "/Volumes/backup/.clj-tools-fs-journal"})
 ;; crash mid-plan (kill -9, host error) leaves the journal's :done
 ;; records as the source of truth — no re-checking preconditions, no
 ;; guessing which failures mean "already did this":
 (fs/recover! "/Volumes/backup/notes"
-             {:host h :journal "/Volumes/backup/.corevector-fs-journal"})
+             {:host h :journal "/Volumes/backup/.clj-tools-fs-journal"})
 ;; => {:status :ok :completed [...]}    resumed at the first undone op,
 ;;                                      never re-ran what already landed
 
@@ -251,16 +251,16 @@ for the full `opts` contract (`:same` projection ladder, `:filter`,
 
 Ran end to end against real temp trees — `fs/dry-run`, an `fs/apply!`
 crashed mid-plan via a syscall-boundary fault injection (same technique
-art/corevector-fs#5's crash-injection suite uses), then `fs/recover!`
+art/clj-tools-fs#5's crash-injection suite uses), then `fs/recover!`
 resuming and completing — confirming: the plan above (delete the
 unprotected extraneous file, recopy the changed one, create the missing
 one), the protected `local/keep.txt` survives untouched throughout, and
-reconciling again afterward returns `[]`. art/corevector-fs#6 slice 5
+reconciling again afterward returns `[]`. art/clj-tools-fs#6 slice 5
 exit criterion.
 
 ## Standing queries (`fs/live!`)
 
-`corevector.fs.watch` turns a subtree into a stream of **snapshot deltas** —
+`tools.fs.watch` turns a subtree into a stream of **snapshot deltas** —
 `{:entered :exited :changed}`, computed by diffing two snapshots. Consumers
 never see filesystem events, only deltas; that is what lets a native watcher
 (FSEvents, `WatchService`) ship later as a pure latency upgrade without an
@@ -271,7 +271,7 @@ is an ordinary function, so all of the delta logic runs on JVM Clojure,
 Babashka and clz alike, and is tested with a fake clock and no threads.
 
 ```clojure
-(require '[corevector.fs.watch :as watch])
+(require '[tools.fs.watch :as watch])
 
 (def w (watch/watcher {:host h :root "/Users/art/notes"}))
 ;; ... something writes c.md ...
@@ -282,13 +282,13 @@ Babashka and clz alike, and is tested with a fake clock and no threads.
 ;; poll! again with w' and nothing changed => an empty delta
 ```
 
-The interval loop lives in `corevector.fs.watch.driver` — plain `.clj`,
+The interval loop lives in `tools.fs.watch.driver` — plain `.clj`,
 JVM/bb only, since a loop needs a thread and a sleep (same fencing as
-`corevector.fs.host.digest`). A clz host keeps every semantic and just
+`tools.fs.host.digest`). A clz host keeps every semantic and just
 calls `poll!` from whatever scheduler it has.
 
 ```clojure
-(require '[corevector.fs.watch.driver :as live])
+(require '[tools.fs.watch.driver :as live])
 
 (def handle (live/live! {:host h :root root :interval-ms 50}
                         (fn [delta] (prn delta))))
@@ -319,11 +319,11 @@ correctness: the snapshot comparison is the source of truth on every path.
 Ran end to end on both JVM Clojure and Babashka against a real temp tree —
 the deltas above are that run's actual output, `live/snap` stays a real
 sorted-map throughout, and the pull API reproduces the same deltas with no
-thread involved. art/corevector-fs#7, `fs/live!` slice.
+thread involved. art/clj-tools-fs#7, `fs/live!` slice.
 
 ## Relations (`fs/relation`)
 
-`corevector.fs.relational` projects a snapshot into a **set of tuples**, so
+`tools.fs.relational` projects a snapshot into a **set of tuples**, so
 questions that are relational can be asked with relational algebra instead of
 a hand-rolled fold. It is the one namespace in this library with a
 dependency — [corevector-relational][rel] — and the dependency is optional
@@ -335,9 +335,9 @@ alias, its own test runner, and its own (skippable) legs in
 [rel]: corevector-relational
 
 ```clojure
-(require '[corevector.fs :as fs]
-         '[corevector.fs.host.jvm :as jvm]
-         '[corevector.fs.relational :as rel])
+(require '[tools.fs :as fs]
+         '[tools.fs.host.jvm :as jvm]
+         '[tools.fs.relational :as rel])
 
 (def snap (fs/snapshot root {:host (jvm/host)}))
 (def r (rel/relation snap))
@@ -399,11 +399,11 @@ in a sequence, the stepped view equals one recomputed from scratch.
 Ran end to end on JVM Clojure and Babashka against a real temp tree — the
 outputs above are that run's; the suite behind them is green on clz too (the
 walkthrough itself is not, it opens a real directory through JVM interop).
-art/corevector-fs#7, `fs/relation` slice.
+art/clj-tools-fs#7, `fs/relation` slice.
 
 ## Typed filestores (`dirspec`)
 
-`corevector.fs.dirspec` says what a directory tree is *allowed to contain*,
+`tools.fs.dirspec` says what a directory tree is *allowed to contain*,
 the way `clojure.spec`'s `s/cat` says what a sequence is allowed to contain —
 as a regular expression, here over a directory's entries in sorted-name
 order. It is the second optional dependency ([corevector-parsers][par], the
@@ -413,7 +413,7 @@ alias, runner and skippable legs, and nothing in the core requires it.
 [par]: https://github.com/artmsh/clj-tools-parsers
 
 ```clojure
-(require '[corevector.fs.dirspec :as ds])
+(require '[tools.fs.dirspec :as ds])
 
 (def spec
   {:entries [:cat [:file "README.md"]
@@ -494,7 +494,7 @@ suite, not asserted by this paragraph.
 Ran end to end on JVM Clojure and Babashka against a real temp tree — the
 outputs above are that run's; the suite behind them is green on clz too (the
 walkthrough itself is not, it opens a real directory through JVM interop).
-art/corevector-fs#7, dirspec slice.
+art/clj-tools-fs#7, dirspec slice.
 
 ## Running the tests
 

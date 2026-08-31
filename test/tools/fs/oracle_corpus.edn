@@ -1,0 +1,115 @@
+;; Committed regression corpus for the wave-1 oracle (art/clj-tools-fs#3).
+;; Each entry: {:seed n :expected (project (simulate (:snapshot (gen-case n)) (:plan (gen-case n))))}
+;; recorded once from a JVM run that also confirmed real apply!+re-snapshot
+;; matched `simulate` for these seeds (tools.fs.oracle-runner). Replayed on
+;; every host by tools.fs.replay-test, using only `simulate` (pure, portable)
+;; — so this pins `simulate`'s cross-host behavior, not real IO, against regressions.
+[{:seed 1, :expected {"e" {:type :dir}}}
+ {:seed 2, :expected {"b" {:type :dir}}}
+ {:seed 3,
+  :expected
+  {"c" {:type :dir},
+   "d" {:type :dir},
+   "d/b" {:type :file, :size 8},
+   "e" {:type :file, :size 7}}}
+ {:seed 4,
+  :expected
+  {"a" {:type :dir},
+   "c" {:type :dir},
+   "c/b" {:type :dir},
+   "c/b/e" {:type :file, :size 3}}}
+ {:seed 5,
+  :expected
+  {"a" {:type :dir},
+   "a/c" {:type :dir},
+   "a/d" {:type :file, :size 10},
+   "c" {:type :dir},
+   "d" {:type :dir},
+   "d/c" {:type :dir}}}
+ {:seed 6,
+  :expected {"a" {:type :file, :size 7}, "b" {:type :file, :size 9}}}
+ {:seed 7, :expected {"b" {:type :dir}}}
+ {:seed 8, :expected {"a" {:type :dir}}}
+ {:seed 9,
+  :expected
+  {"a" {:type :dir},
+   "a/e" {:type :dir},
+   "a/e/a" {:type :dir},
+   "b" {:type :dir},
+   "b/d" {:type :dir}}}
+ {:seed 10,
+  :expected
+  {"b" {:type :file, :size 1},
+   "d" {:type :dir},
+   "d/b" {:type :file, :size 10},
+   "d/e" {:type :file, :size 1}}}
+ {:seed 11,
+  :expected
+  {"a" {:type :file, :size 7},
+   "c" {:type :dir},
+   "c/d" {:type :file, :size 10},
+   "e" {:type :dir}}}
+ {:seed 12, :expected {}}
+ {:seed 13, :expected {"a" {:type :dir}, "a/e" {:type :dir}}}
+ {:seed 14,
+  :expected
+  {"d" {:type :dir},
+   "d/a" {:type :dir},
+   "d/a/b" {:type :file, :size 10},
+   "d/c" {:type :file, :size 1},
+   "e" {:type :dir},
+   "e/b" {:type :file, :size 1}}}
+ {:seed 15,
+  :expected
+  {"d" {:type :dir},
+   "d/e" {:type :dir},
+   "d/e/c" {:type :file, :size 5},
+   "e" {:type :dir}}}
+ {:seed 16,
+  :expected {"c" {:type :dir}, "c/b" {:type :dir}, "e" {:type :dir}}}
+ {:seed 17,
+  :expected
+  {"a" {:type :dir},
+   "a/a" {:type :dir},
+   "a/a/e" {:type :dir},
+   "a/a/e/d" {:type :dir},
+   "a/a/e/d/b" {:type :dir}}}
+ {:seed 18,
+  :expected {"b" {:type :file, :size 1}, "c" {:type :file, :size 5}}}
+ {:seed 19,
+  :expected
+  {"b" {:type :dir},
+   "b/b" {:type :file, :size 10},
+   "b/c" {:type :dir}}}
+ {:seed 20,
+  :expected
+  {"c" {:type :file, :size 8},
+   "d" {:type :dir},
+   "e" {:type :dir},
+   "e/d" {:type :file, :size 8}}}
+ {:seed 42, :expected {"b" {:type :file, :size 1}}}
+ {:seed 71,
+  :expected
+  {"a" {:type :file, :size 5},
+   "d" {:type :file, :size 1},
+   "e" {:type :file, :size 1}}}
+ {:seed 100,
+  :expected
+  {"b" {:type :file, :size 1},
+   "c" {:type :dir},
+   "c/a" {:type :dir},
+   "e" {:type :dir},
+   "e/c" {:type :file, :size 6}}}
+ {:seed 1000,
+  :expected {"a" {:type :dir}, "d" {:type :dir}, "d/d" {:type :dir}}}
+ {:seed 12345,
+  :expected
+  {"a" {:type :dir},
+   "b" {:type :dir},
+   "b/d" {:type :dir},
+   "b/e" {:type :file, :size 8},
+   "c" {:type :dir},
+   "c/d" {:type :file, :size 8}}}
+ {:seed 999999,
+  :expected {"c" {:type :file, :size 9}, "e" {:type :file, :size 0}}}
+ {:seed 2147483646, :expected {"a" {:type :file, :size 8}}}]
