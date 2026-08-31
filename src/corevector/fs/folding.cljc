@@ -125,9 +125,12 @@
 (defn- axis-verdict
   "Fold the per-candidate verdicts for one axis into `:folds`, `:distinct`
   or `:untested`. `:folds` wins over `:distinct` if they ever disagree —
-  the wider answer is the safe one (see the namespace docstring), and a
-  directory holding a hardlinked case-pair on a folding volume is the way
-  that disagreement actually happens."
+  the wider answer is the safe one (see the namespace docstring). One
+  volume should never produce both: `:distinct` proves sensitivity and
+  `:folds` proves folding. This is the safety net for the case where it
+  happens anyway — a name created, removed or renamed between `list-dir`
+  and the `lstat`s — and it breaks toward the fold rather than toward the
+  outcome that loses a file."
   [verdicts]
   (cond
     (some #(= :folds %) verdicts) :folds
