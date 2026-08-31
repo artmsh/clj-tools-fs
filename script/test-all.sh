@@ -29,6 +29,7 @@ echo "── clz ─────────────────────
 # replay-test, hash-test and watch-test still run here: none of them needs
 # anything host-specific (watch-test drives a fake in-memory Host).
 clz_out=$(clz -L src -L test test \
+  test/corevector/fs/fs_test.cljc \
   test/corevector/fs/selector_test.cljc \
   test/corevector/fs/plan_test.cljc \
   test/corevector/fs/editor_test.cljc \
