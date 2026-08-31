@@ -533,10 +533,17 @@
   state optimistically, as if it had succeeded) so a single call surfaces
   every conflict in the plan, Stow-style.
 
-  `opts`: `{:case :sensitive|:ascii|:unicode :fold fold-fn}` — see
+  `opts`: `{:case-mode :sensitive|:ascii|:unicode :fold fold-fn}` — see
   `corevector.fs.selector`'s `:case` docs; `:fold` is required for
   `:unicode` (selector.cljc/plan.cljc stay host-free, so no fold fn is
   built in).
+
+  `:case-mode :auto` (charter decision 12, art/corevector-fs#29) is *not*
+  accepted here and is rejected loudly rather than silently treated as
+  `:sensitive`: resolving it means probing the real volume, which needs a
+  `Host` this namespace deliberately does not have. Call `fs/check`, which
+  does the probe once per call and passes the resolved mode down, or
+  resolve it yourself with `corevector.fs.folding/resolve-case-mode`.
 
   Returns `{:ok? bool :conflicts [...]}`. Conflict shapes:
   `{:conflict :precondition :op-index i :op op :clause c}` and
@@ -547,7 +554,9 @@
          fold-fn (case case-mode
                    :sensitive identity
                    :ascii str/lower-case
-                   :unicode (or fold (throw (ex-info "check: :case :unicode requires :fold" {:opts opts}))))
+                   :unicode (or fold (throw (ex-info "check: :case :unicode requires :fold" {:opts opts})))
+                   :auto (throw (ex-info "check: :case-mode :auto needs a host to probe with — use fs/check or corevector.fs.folding/resolve-case-mode"
+                                          {:opts opts})))
          [virtual-snap conflicts]
          (reduce
           (fn [[snap conflicts] [i op]]

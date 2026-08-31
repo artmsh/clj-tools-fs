@@ -828,3 +828,55 @@
     (let [h (jvm/host)
           result (fs/apply! root [(plan/rm "a.txt")] {:host h})]
       (is (= :ok (:status result))))))
+
+;; ---------------------------------------------------------------------
+;; :case :auto — the real-volume side of the probe (art/corevector-fs#29).
+;; The tier itself is a property of whatever volume the temp dir lands on
+;; (an APFS root is typically folding, a case-sensitive APFS volume or any
+;; Linux ext4/tmpfs is not), so these assert the invariants that hold on
+;; every volume rather than a tier this test cannot know. The tier decision
+;; table is pinned against a fake Host in `corevector.fs.folding-test`.
+
+(deftest probe-answers-a-real-volume-without-touching-it
+  (with-tmp-tree [root]
+    (spit (str root "/Readme.md") "hello")
+    (spit (str root "/notes.txt") "x")
+    (let [h (jvm/host)
+          before (fs/snapshot root {:host h})
+          {:keys [tier evidence dir]} (fs/probe-folding h root)]
+      (is (contains? #{:sensitive :ascii :unicode} tier)
+          "a directory with cased names is always answerable")
+      (is (= root dir))
+      (is (contains? #{:folds :distinct} (:ascii evidence)))
+      (is (= before (fs/snapshot root {:host h}))
+          "non-mutating: not one entry added, removed or restatted differently"))))
+
+(deftest probe-of-an-empty-directory-is-unknown-on-a-real-volume-too
+  (with-tmp-tree [root]
+    (is (= :unknown (:tier (fs/probe-folding (jvm/host) root))))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (fs/resolve-case-mode :auto (jvm/host) root)))))
+
+(deftest probe-agrees-with-what-the-volume-actually-does
+  (testing "the probe's verdict, checked against the ground truth it is
+  predicting: whether a differently-cased spelling of an existing file
+  opens that same file"
+    (with-tmp-tree [root]
+      (spit (str root "/Readme.md") "hello")
+      (let [h (jvm/host)
+            tier (:tier (fs/probe-folding h root))
+            folds-in-fact? (some? (host/lstat h (str root "/README.MD")))]
+        (is (= folds-in-fact? (not= :sensitive tier)))))))
+
+(deftest fs-check-auto-resolves-against-a-real-root
+  (with-tmp-tree [root]
+    (spit (str root "/Readme.md") "hello")
+    (let [h (jvm/host)
+          snap (fs/snapshot root {:host h})
+          folds? (some? (host/lstat h (str root "/README.MD")))
+          {:keys [ok? conflicts]} (fs/check snap [(fs/write "README.md" "other")]
+                                            {:case-mode :auto :host h :root root})]
+      (if folds?
+        (do (is (not ok?))
+            (is (= [:case-collision] (mapv :conflict conflicts))))
+        (is ok? "on a case-sensitive volume the two names are simply two files")))))

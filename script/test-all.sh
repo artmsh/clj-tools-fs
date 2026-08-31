@@ -38,7 +38,8 @@ clz_out=$(clz -L src -L test test \
   test/corevector/fs/journal_test.cljc \
   test/corevector/fs/replay_test.cljc \
   test/corevector/fs/hash_test.cljc \
-  test/corevector/fs/watch_test.cljc 2>&1) || fail=1
+  test/corevector/fs/watch_test.cljc \
+  test/corevector/fs/folding_test.cljc 2>&1) || fail=1
 echo "$clz_out" | tail -4
 if ! echo "$clz_out" | grep -Eq '^Ran [1-9][0-9]* tests\.$' ||
    ! echo "$clz_out" | grep -q ' 0 failures, 0 errors'; then
