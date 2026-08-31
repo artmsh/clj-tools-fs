@@ -226,6 +226,69 @@ one), the protected `local/keep.txt` survives untouched throughout, and
 reconciling again afterward returns `[]`. art/corevector-fs#6 slice 5
 exit criterion.
 
+## Standing queries (`fs/live!`)
+
+`corevector.fs.watch` turns a subtree into a stream of **snapshot deltas** —
+`{:entered :exited :changed}`, computed by diffing two snapshots. Consumers
+never see filesystem events, only deltas; that is what lets a native watcher
+(FSEvents, `WatchService`) ship later as a pure latency upgrade without an
+API change. Charter decision 10.
+
+The portable core is *pull*-shaped: a watcher is a plain value and `poll!`
+is an ordinary function, so all of the delta logic runs on JVM Clojure,
+Babashka and clz alike, and is tested with a fake clock and no threads.
+
+```clojure
+(require '[corevector.fs.watch :as watch])
+
+(def w (watch/watcher {:host h :root "/Users/art/notes"}))
+;; ... something writes c.md ...
+(let [[w' delta] (watch/poll! w)]
+  delta)
+;; => {:entered {"c.md" {:type :file :size 5 ...}}
+;;     :exited  {} :changed {} :full? true}
+;; poll! again with w' and nothing changed => an empty delta
+```
+
+The interval loop lives in `corevector.fs.watch.driver` — plain `.clj`,
+JVM/bb only, since a loop needs a thread and a sleep (same fencing as
+`corevector.fs.host.digest`). A clz host keeps every semantic and just
+calls `poll!` from whatever scheduler it has.
+
+```clojure
+(require '[corevector.fs.watch.driver :as live])
+
+(def handle (live/live! {:host h :root root :interval-ms 50}
+                        (fn [delta] (prn delta))))
+;; each non-empty delta, as they landed:
+;; {:entered ("notes/b.md") :exited nil       :changed ("notes")       :full? true}
+;; {:entered nil            :exited nil       :changed ("notes/a.md")  :full? true}
+;; {:entered nil            :exited ("notes/b.md") :changed ("notes")  :full? true}
+(live/stop! handle)
+```
+
+Note the `"notes"` directory itself showing up as `:changed`: creating and
+deleting a child bumps its parent's mtime, and a delta reports what the
+snapshot says, not what it guesses you meant. `:same` picks which entry keys
+count (default `[:type :size :mtime-ms :mode :target]` — deliberately not
+`:ino`, which every atomic rewrite changes); pass `:same [:type :size :hash]`
+with `:attrs? true` for content-truth deltas, and a shared `:cache` atom so
+polling a quiet tree doesn't re-hash it every interval.
+
+A native tier feeds **hints**, never deltas: `{:kind :touched :path dir}`
+narrows the next `poll!`'s rescan to that directory once it has been quiet
+for `:debounce-ms`, and `{:kind :overflow}` — what every kernel event queue
+eventually reports — discards the narrowing and forces a full rescan. A
+dropped or duplicated hint therefore costs latency or CPU, never
+correctness: the snapshot comparison is the source of truth on every path.
+`:mode :hinted` opts into that narrowing; the default `:mode :poll` (the
+`:watch-tier :poll` every host reports today) rescans the root every time.
+
+Ran end to end on both JVM Clojure and Babashka against a real temp tree —
+the deltas above are that run's actual output, `live/snap` stays a real
+sorted-map throughout, and the pull API reproduces the same deltas with no
+thread involved. art/corevector-fs#7, `fs/live!` slice.
+
 ## Running the tests
 
 ```sh
