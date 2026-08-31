@@ -88,8 +88,11 @@
               (if (nil? close)
                 (recur (inc i) (.append out (glob-char->regex fold c)))
                 (let [alts (str/split (subs pattern (inc i) close) #",")]
+                  ;; Recurse through the same per-character compiler the top
+                  ;; level uses, so `*`, `?` and `[...]` inside a `{}` branch
+                  ;; compile the same as anywhere else (art/clj-tools-fs#35).
                   (recur (inc close)
-                         (.append out (str "(?:" (str/join "|" (map #(str/join (map (partial glob-char->regex fold) %)) alts)) ")"))))))
+                         (.append out (str "(?:" (str/join "|" (map #(glob->regex-source % fold) alts)) ")"))))))
 
             (= c \[)
             (let [close (str/index-of pattern "]" (inc i))]
@@ -105,16 +108,23 @@
             :else
             (recur (inc i) (.append out (glob-char->regex fold c))))))))))
 
+(defn opts->fold-fn
+  "`compile-selector`/`glob->pred` opts -> the fold fn for their `:case-mode`.
+  Shared by every selector node that compares path literals, so they all
+  agree on one `:case-mode` instead of drifting node-by-node (#35)."
+  [{:keys [case-mode fold] :or {case-mode :sensitive}}]
+  (case case-mode
+    :sensitive identity
+    :ascii (fn [^String s] (str/lower-case s))
+    :unicode (or fold str/lower-case)))
+
 (defn glob->pred
   "Compile glob `pattern` to a predicate fn of one path string. `case-mode`:
   `:sensitive` (default), `:ascii`, or `:unicode` (caller-supplied fold fn
   required — see `compile-selector`'s opts)."
   ([pattern] (glob->pred pattern {}))
-  ([pattern {:keys [case-mode fold] :or {case-mode :sensitive}}]
-   (let [fold-fn (case case-mode
-                   :sensitive identity
-                   :ascii (fn [^String s] (str/lower-case s))
-                   :unicode (or fold str/lower-case))
+  ([pattern opts]
+   (let [fold-fn (opts->fold-fn opts)
          ;; The fold goes *into* the compiler, applied to the pattern's
          ;; literals as they are emitted — never over the finished regex
          ;; source, which folds the metacharacters too (#32).
@@ -145,9 +155,12 @@
                         (fn [pe] (not (pred pe))))
                  :glob (let [pred (glob->pred (first args) opts)]
                          (fn [[path _]] (pred path)))
-                 :prefix (let [prefix (first args)]
-                           (fn [[path _]] (or (= path prefix)
-                                               (str/starts-with? path (str prefix "/")))))
+                 :prefix (let [fold-fn (opts->fold-fn opts)
+                               prefix (fold-fn (first args))]
+                           (fn [[path _]]
+                             (let [path (fold-fn path)]
+                               (or (= path prefix)
+                                   (str/starts-with? path (str prefix "/"))))))
                  :file (fn [[_ e]] (= (:type e) :file))
                  :dir (fn [[_ e]] (= (:type e) :dir))
                  :symlink (fn [[_ e]] (= (:type e) :symlink))

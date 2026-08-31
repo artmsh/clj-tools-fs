@@ -68,6 +68,19 @@
       (is (pred "readme.txt"))
       (is (not (pred "0readme.txt"))))))
 
+(deftest glob-and-quantifiers-inside-alternation
+  (testing "art/clj-tools-fs#35: `*`, `?` and `[...]` inside a `{}` branch
+  recurse through the same per-character compiler as everywhere else,
+  rather than being escaped to literals by the alternation branch"
+    (is ((sel/glob->pred "{ba*r,foo}.txt") "bar.txt"))
+    (is ((sel/glob->pred "{ba*r,foo}.txt") "baXXXr.txt"))
+    (is (not ((sel/glob->pred "{ba*r,foo}.txt") "baz.txt")))
+    (is ((sel/glob->pred "{a?c,foo}.txt") "abc.txt"))
+    (is (not ((sel/glob->pred "{a?c,foo}.txt") "ac.txt")))
+    (is (not ((sel/glob->pred "{a?c,foo}.txt") "a/c.txt")) "? does not cross /")
+    (is ((sel/glob->pred "{[abc]x,foo}.txt") "ax.txt"))
+    (is (not ((sel/glob->pred "{[abc]x,foo}.txt") "dx.txt")))))
+
 (def ^:private entries
   [["a.jpg" {:type :file :size 10 :mtime-ms 5}]
    ["sub" {:type :dir :size 0 :mtime-ms 5}]
@@ -81,6 +94,14 @@
     (is (= #{"a.jpg" "sub" "sub/b.jpg"} (set (map first (sel/select entries [:not [:symlink]]))))))
   (testing ":prefix"
     (is (= #{"sub" "sub/b.jpg" "sub/link"} (set (map first (sel/select entries [:prefix "sub"]))))))
+  (testing "art/clj-tools-fs#35: :prefix honours :case-mode like every other
+  literal-comparing node instead of always matching case-sensitively"
+    (let [entries [["Docs/x.txt" {:type :file}] ["docs/y.txt" {:type :file}]]]
+      (is (= #{"Docs/x.txt"} (set (map first (sel/select entries [:prefix "Docs"])))))
+      (is (= #{"Docs/x.txt" "docs/y.txt"}
+             (set (map first (sel/select entries [:prefix "Docs"] {:case-mode :ascii})))))
+      (is (= #{"Docs/x.txt" "docs/y.txt"}
+             (set (map first (sel/select entries [:prefix "Docs"] {:case-mode :unicode})))))))
   (testing ":depth"
     (is (= #{"a.jpg" "sub"} (set (map first (sel/select entries [:depth 0]))))))
   (testing "comparators"
