@@ -289,11 +289,95 @@ the deltas above are that run's actual output, `live/snap` stays a real
 sorted-map throughout, and the pull API reproduces the same deltas with no
 thread involved. art/corevector-fs#7, `fs/live!` slice.
 
+## Relations (`fs/relation`)
+
+`corevector.fs.relational` projects a snapshot into a **set of tuples**, so
+questions that are relational can be asked with relational algebra instead of
+a hand-rolled fold. It is the one namespace in this library with a
+dependency — [corevector-relational][rel] — and the dependency is optional
+and one-way: nothing in the core requires it, so a consumer who never loads
+this namespace never sees it on the classpath. It has its own `:relational`
+alias, its own test runner, and its own (skippable) legs in
+`script/test-all.sh`.
+
+[rel]: corevector-relational
+
+```clojure
+(require '[corevector.fs :as fs]
+         '[corevector.fs.host.jvm :as jvm]
+         '[corevector.fs.relational :as rel])
+
+(def snap (fs/snapshot root {:host (jvm/host)}))
+(def r (rel/relation snap))
+
+(first (filter #(= "a/README.md" (:path %)) r))
+;; {:path "a/README.md" :parent "a" :name "README.md" :depth 2
+;;  :type :file :size 2 :mtime-ms 1756... :mode 420 :target nil :hash nil}
+```
+
+Every tuple carries every key in `rel/header`, `nil` where the entry does not
+have one. That uniformity is load-bearing rather than tidy: `divide`, `join`
+and `project` all derive their header from `(first rel)`, so one ragged tuple
+silently changes the question being asked.
+
+The headline question is **relational division** — "which directories contain
+*all* of these?":
+
+```clojure
+(rel/contains-all r ["build.edn" "README.md"])   ;=> #{"a"}
+(rel/contains-all r ["build.edn" "src"])         ;=> #{"a" "b"}
+```
+
+`contains-all` projects to `[:parent :name]` before dividing, and that
+projection is the whole reason it is a function rather than a line in this
+README. `divide` derives the quotient header as *everything not in the
+divisor*, so dividing the full header by `#{{:name "build.edn"}}` asks for
+(parent, size, mtime, mode, …) combinations shared by every name — reliably
+empty, and wrong in a way that looks like a legitimate answer.
+
+### Live views
+
+A view can be **maintained** from `fs/live!` deltas rather than recomputed
+per poll, and the reason is an exact correspondence rather than an analogy: a
+Z-set is `{tuple -> weight}`, and a watch delta is precisely a set of `+1`s
+(`:entered`), `-1`s (`:exited`) and `-1`/`+1` pairs (`:changed`).
+
+```clojure
+(def v (rel/view snap {:select #(= :file (:type %)) :project [:parent :name]}))
+
+(sort-by (juxt :parent :name) (:rel v))
+;; ({:parent "a" :name "README.md"} {:parent "a" :name "build.edn"}
+;;  {:parent "b" :name "build.edn"})
+
+;; ... a README.md appears under b/ ...
+(let [[v' delta] (rel/step v (second (watch/poll! w)))]
+  delta                                            ;=> {{:parent "b" :name "README.md"} 1}
+  (rel/contains-all (:base v') ["build.edn" "README.md"]))
+;;=> #{"a" "b"}
+```
+
+Weights summing is what makes this trustworthy in the other direction too. A
+file whose `:size` moved is a `:changed` entry, but under a `[:parent :name]`
+projection the `-1` and `+1` land on the *same* tuple, cancel, and the view is
+not touched at all — a poll it cannot see costs it nothing.
+
+The suite asserts the property that actually matters: after every single edit
+in a sequence, the stepped view equals one recomputed from scratch.
+
+Verified end to end on JVM Clojure, Babashka and clz against a real temp
+tree — the outputs above are that run's. art/corevector-fs#7, `fs/relation`
+slice.
+
 ## Running the tests
 
 ```sh
 script/test-all.sh
 ```
+
+Four legs by default — JVM Clojure, its test.check oracle, Babashka and clz —
+plus three more for the optional `fs/relation` suite when a
+`../corevector-relational` checkout is present. Without it that section
+reports `skipped` and the rest still runs green.
 
 ## License
 

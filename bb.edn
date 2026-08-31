@@ -1,4 +1,11 @@
 {:paths ["src" "test"]
  :tasks
  {test {:doc  "Run the suite on Babashka"
-        :task (exec 'corevector.fs.test-runner/-main)}}}
+        :task (exec 'corevector.fs.test-runner/-main)}
+  ;; The optional fs/relation suite (art/corevector-fs#7). bb has no
+  ;; dependency resolution here, so the sibling checkout goes on the
+  ;; classpath by path; `script/test-all.sh` skips this task when it is
+  ;; absent rather than failing.
+  relational {:doc      "Run the optional fs/relation suite on Babashka"
+              :extra-paths ["../corevector-relational/src"]
+              :task     (exec 'corevector.fs.relational-runner/-main)}}}

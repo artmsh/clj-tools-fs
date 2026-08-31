@@ -8,6 +8,17 @@
   ;; corpus/fixed-seed replay (corevector.fs.replay-test) still runs under
   ;; :test (and under clz) — it needs corevector.fs.oracle-gen, not
   ;; test.check itself.
+  ;; fs/relation (art/corevector-fs#7) is the one namespace with a
+  ;; dependency, and it is optional: nothing in the core requires
+  ;; corevector.fs.relational, so this alias is the only way that library
+  ;; reaches the classpath. `:local/root` rather than a git coordinate
+  ;; because the clz leg resolves nothing — it needs a real directory to
+  ;; put on `-L` — and a sibling checkout is what all three legs can
+  ;; agree on. Its own runner, for the same reason `:oracle` has one.
+  :relational {:extra-paths ["test"]
+               :extra-deps  {corevector/relational
+                             {:local/root "../corevector-relational"}}
+               :main-opts   ["-m" "corevector.fs.relational-runner"]}
   :oracle {:extra-paths ["test"]
            :extra-deps  {org.clojure/test.check {:mvn/version "1.1.1"}}
            :main-opts   ["-m" "corevector.fs.oracle-runner"]}}}
