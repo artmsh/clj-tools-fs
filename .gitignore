@@ -4,3 +4,5 @@
 .DS_Store
 target/
 .claude/
+.agents/
+skills-lock.json
