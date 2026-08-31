@@ -1,10 +1,10 @@
 (ns bench-snapshot
-  "art/corevector-fs#3 exit criterion: '200k-entry scale benchmark (heap +
+  "art/clj-tools-fs#3 exit criterion: '200k-entry scale benchmark (heap +
   walk time) on the sorted-map representation — record numbers in the
   ticket before freezing.' Run: `clojure -Sdeps '{:paths [\"src\"]}' -M
   script/bench_snapshot.clj [n]` (default n=200000). JVM reference host."
-  (:require [corevector.fs :as fs]
-            [corevector.fs.host.jvm :as jvm]))
+  (:require [tools.fs :as fs]
+            [tools.fs.host.jvm :as jvm]))
 
 (defn- build-tree! [root n]
   (let [dirs-per-level 20
@@ -31,7 +31,7 @@
 (defn -main [& [n-arg]]
   (let [n (Long/parseLong (or n-arg "200000"))
         root (str (java.nio.file.Files/createTempDirectory
-                   "corevector-fs-bench" (make-array java.nio.file.attribute.FileAttribute 0)))]
+                   "clj-tools-fs-bench" (make-array java.nio.file.attribute.FileAttribute 0)))]
     (println "building" n "entries under" root "...")
     (let [actual (build-tree! root n)
           h (jvm/host)
