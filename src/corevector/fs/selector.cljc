@@ -31,10 +31,24 @@
 ;; ---------------------------------------------------------------------
 ;; glob -> regex
 
-(defn- glob-char->regex [c]
-  (cond
-    (#{\. \+ \( \) \| \^ \$} c) (str "\\" c)
-    :else (str c)))
+(defn- glob-char->regex
+  "One *literal* glob character as regex source. `fold` (identity unless
+  the selector is case-folding) is applied to the character itself, never
+  to the escape that wraps it — folding emitted regex syntax is how
+  art/corevector-fs#32 turned `\\Q` into the illegal escape `\\q`.
+
+  Every regex metacharacter that can reach here is escaped, `\\` included:
+  a backslash in a glob is a literal backslash, and passing it through raw
+  let the *path*'s regex syntax leak in (`a\\Qb` quoted the rest of the
+  pattern rather than matching `a\\Qb`). Escaping is per character of the
+  folded result, so a fold that expands one character to several still
+  yields legal source."
+  [fold c]
+  (str/join (map (fn [fc]
+                   (if (#{\. \+ \( \) \| \^ \$ \\ \[ \] \{ \} \?  \*} fc)
+                     (str "\\" fc)
+                     (str fc)))
+                 (fold (str c)))))
 
 (defn glob->regex-source
   "Hand-written glob compiler. Supports `*` (any run, not crossing `/`),
@@ -42,8 +56,14 @@
   \"zero or more directories\" convention), `?` (one char, not `/`),
   `{a,b,c}` alternation (no nesting), and `[...]`/`[!...]` character
   classes. No external regex-dialect dependency — the output is a plain
-  regex source string, compiled with the host runtime's own `re-pattern`."
-  [pattern]
+  regex source string, compiled with the host runtime's own `re-pattern`.
+
+  The 2-arity applies `fold` to the pattern's *literal* characters only —
+  the class bodies and alternation branches included — and leaves every
+  metacharacter this compiler emits untouched. Folding the finished source
+  instead is art/corevector-fs#32."
+  ([pattern] (glob->regex-source pattern identity))
+  ([pattern fold]
   (let [n (count pattern)]
     (loop [i 0, out (StringBuilder.)]
       (if (>= i n)
@@ -66,21 +86,24 @@
             (= c \{)
             (let [close (str/index-of pattern "}" i)]
               (if (nil? close)
-                (recur (inc i) (.append out (glob-char->regex c)))
+                (recur (inc i) (.append out (glob-char->regex fold c)))
                 (let [alts (str/split (subs pattern (inc i) close) #",")]
                   (recur (inc close)
-                         (.append out (str "(?:" (str/join "|" (map #(str/join (map glob-char->regex %)) alts)) ")"))))))
+                         (.append out (str "(?:" (str/join "|" (map #(str/join (map (partial glob-char->regex fold) %)) alts)) ")"))))))
 
             (= c \[)
             (let [close (str/index-of pattern "]" (inc i))]
               (if (nil? close)
-                (recur (inc i) (.append out (glob-char->regex c)))
-                (let [body (subs pattern (inc i) close)
-                      body (if (str/starts-with? body "!") (str "^" (subs body 1)) body)]
+                (recur (inc i) (.append out (glob-char->regex fold c)))
+                ;; `!` negation and `-` ranges are class syntax; the rest of
+                ;; the body is literal, so only it is folded.
+                (let [neg? (str/starts-with? (subs pattern (inc i) close) "!")
+                      body (cond-> (subs pattern (inc i) close) neg? (subs 1))
+                      body (str (when neg? "^") (fold body))]
                   (recur (inc close) (.append out (str "[" body "]"))))))
 
             :else
-            (recur (inc i) (.append out (glob-char->regex c)))))))))
+            (recur (inc i) (.append out (glob-char->regex fold c))))))))))
 
 (defn glob->pred
   "Compile glob `pattern` to a predicate fn of one path string. `case-mode`:
@@ -88,12 +111,14 @@
   required — see `compile-selector`'s opts)."
   ([pattern] (glob->pred pattern {}))
   ([pattern {:keys [case-mode fold] :or {case-mode :sensitive}}]
-   (let [re (re-pattern (str "^" (glob->regex-source pattern) "$"))
-         fold-fn (case case-mode
+   (let [fold-fn (case case-mode
                    :sensitive identity
                    :ascii (fn [^String s] (str/lower-case s))
                    :unicode (or fold str/lower-case))
-         re (if (= case-mode :sensitive) re (re-pattern (str "^" (fold-fn (glob->regex-source pattern)) "$")))]
+         ;; The fold goes *into* the compiler, applied to the pattern's
+         ;; literals as they are emitted — never over the finished regex
+         ;; source, which folds the metacharacters too (#32).
+         re (re-pattern (str "^" (glob->regex-source pattern fold-fn) "$"))]
      (fn [path]
        (boolean (re-matches re (fold-fn path)))))))
 
