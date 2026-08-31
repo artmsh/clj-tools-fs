@@ -67,6 +67,23 @@ else
 fi
 
 echo
+echo "── dirspec (optional dep) ─────────────────"
+# Same shape as the fs/relation leg above, over corevector-parsers.
+ds_root=../corevector-parsers
+if [ ! -d "$ds_root" ]; then
+  echo "skipped — $ds_root not checked out"
+else
+  clojure -M:dirspec || fail=1
+  bb dirspec || fail=1
+  clz_ds_out=$(clz -L src -L test -L "$ds_root/src" script/clz-dirspec.clj 2>&1) || fail=1
+  echo "$clz_ds_out" | tail -3
+  if ! echo "$clz_ds_out" | grep -Eq '^Ran [1-9][0-9]* tests\.$' ||
+     ! echo "$clz_ds_out" | grep -q ' 0 failures, 0 errors'; then
+    fail=1
+  fi
+fi
+
+echo
 if [ "$fail" -eq 0 ]; then
   echo "all runtimes green"
 else

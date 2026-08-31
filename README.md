@@ -368,6 +368,91 @@ Verified end to end on JVM Clojure, Babashka and clz against a real temp
 tree — the outputs above are that run's. art/corevector-fs#7, `fs/relation`
 slice.
 
+## Typed filestores (`dirspec`)
+
+`corevector.fs.dirspec` says what a directory tree is *allowed to contain*,
+the way `clojure.spec`'s `s/cat` says what a sequence is allowed to contain —
+as a regular expression, here over a directory's entries in sorted-name
+order. It is the second optional dependency ([corevector-parsers][par], the
+Brzozowski derivative engine), wired exactly like `fs/relation`'s: its own
+alias, runner and skippable legs, and nothing in the core requires it.
+
+[par]: https://github.com/artmsh/clj-tools-parsers
+
+```clojure
+(require '[corevector.fs.dirspec :as ds])
+
+(def spec
+  {:entries [:cat [:file "README.md"]
+                  [:file "deps.edn"]
+                  [:dir "src" {:entries [:+ [:file "*.clj"]]}]]})
+
+(:ok? (ds/conform snap spec))                    ;=> true
+```
+
+A regex rather than a list of predicates because "exactly one `deps.edn`, at
+most one README, at least one `.clj`" is a statement about **arity and
+alternation**, and a bag of predicates loses precisely that — nothing in it
+stops a second `deps.edn`. Forms are `[:cat …]`, `[:alt …]`, `[:* x]`,
+`[:+ x]`, `[:? x]`, and the matchers `[:file glob]`, `[:dir glob]`,
+`[:dir glob subspec]`, `[:symlink glob]`, `[:entry glob]` (any type). A type
+mismatch is a violation, not a near-miss: `[:file "src"]` does not match a
+directory named `src`.
+
+`conform` returns the **bindings** as well as the verdict — which entry
+satisfied which matcher, which is also how it knows what to recurse into:
+
+```clojure
+(get (:bindings (ds/conform snap spec)) "")
+;; [{:name "README.md" :matcher [:file "README.md"] :type :file}
+;;  {:name "deps.edn"  :matcher [:file "deps.edn"]  :type :file}
+;;  {:name "src"       :matcher [:dir "src" {...}]  :type :dir}]
+```
+
+### It never throws
+
+Not "rarely". A violation is an ordinary value, keyed by the same paths the
+snapshot uses, so an error's location is read exactly like an entry's:
+
+```clojure
+;; a stray notes.txt appears
+(:errors (ds/conform snap spec))
+;;=> {"" {:reason :no-match
+;;        :entries ["README.md" "deps.edn" "notes.txt" "src"]
+;;        :spec [:cat ...]}}
+
+(:errors (ds/conform snap {:entries [:bogus]}))
+;;=> {"" {:reason :invalid-spec :message "dirspec: unknown spec form" ...}}
+```
+
+The engine has three ways to raise — an invalid grammar, `:max-states`
+exceeded, and this namespace's own limit (a directory with more entries than
+the private-use area has codepoints, since each directory's entries *are* its
+alphabet) — and all three come back as `:reason`s. The caller asking "does
+this tree conform?" is not in an exceptional situation when the answer is no.
+A directory whose own entries do not match is not recursed into: bindings
+under a failure would be guesses.
+
+### `materialize` scaffolds, it does not write
+
+```clojure
+(ds/materialize {:entries [:cat [:file "deps.edn"]
+                                [:dir "src" {:entries [:cat [:file "core.clj"]]}]]})
+;;=> [{:op :write :path "deps.edn" ...}
+;;    {:op :mkdir :path "src" ...}
+;;    {:op :write :path "src/core.clj" ...}]
+```
+
+A plan, in `fs/canonical-order`, for `fs/apply!` to run — the same zero-IO
+shape `fs/plan-diff` and `fs/reconcile` have, so a skeleton can be inspected
+or `fs/dry-run`'d before anything touches a disk. Only what the spec
+*requires* is built; optional and repeated pieces, alternations, and any
+matcher whose glob is a pattern rather than a name are left out and listed by
+`ds/notes`, because "which of these did you want" is the caller's question.
+
+Verified end to end on JVM Clojure, Babashka and clz against a real temp
+tree — the outputs above are that run's. art/corevector-fs#7, dirspec slice.
+
 ## Running the tests
 
 ```sh
@@ -375,9 +460,10 @@ script/test-all.sh
 ```
 
 Four legs by default — JVM Clojure, its test.check oracle, Babashka and clz —
-plus three more for the optional `fs/relation` suite when a
-`../corevector-relational` checkout is present. Without it that section
-reports `skipped` and the rest still runs green.
+plus three more for each optional companion — `fs/relation` when a
+`../corevector-relational` checkout is present, dirspec when
+`../corevector-parsers` is. Without them those sections report `skipped` and
+the rest still runs green.
 
 ## License
 
