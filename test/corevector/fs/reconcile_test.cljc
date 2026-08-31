@@ -29,9 +29,16 @@
 (defn- converges-to?
   "Every path in `expected` (a plain snapshot, e.g. `src-f` with unwanted
   paths dissoc'd out and dst-only survivors merged in) matches, on
-  :type/:size/:target, what `plan` produces when simulated against `dst`."
+  :type/:size/:target, what `plan` produces when simulated against `dst`.
+
+  Also asserts the plan is already a `canonical-order` fixed point:
+  `reconcile` orders its ops with `plan/schedule`, and `check`/`simulate`/
+  `dry-run`/`apply!` each re-run `canonical-order` over whatever they're
+  handed, so a plan that isn't one would be re-permuted downstream (see
+  `plan/schedule`, art/corevector-fs#22)."
   [dst plan expected]
   (let [result (plan/simulate dst (plan/canonical-order plan))]
+    (is (= (vec plan) (plan/canonical-order plan)) "canonical-order fixed point")
     (= (into {} (map (fn [[p e]] [p (essential e)])) expected)
        (into {} (map (fn [[p e]] [p (essential e)])) (select-keys result (keys expected))))))
 
