@@ -23,6 +23,7 @@
             corevector.fs.replay-test
             corevector.fs.hash-test
             corevector.fs.watch-test
+            corevector.fs.folding-test
             corevector.fs.host.jvm-test
             corevector.fs.host.digest-test
             corevector.fs.watch.driver-test))
@@ -38,6 +39,7 @@
    'corevector.fs.replay-test
    'corevector.fs.hash-test
    'corevector.fs.watch-test
+   'corevector.fs.folding-test
    'corevector.fs.host.jvm-test
    'corevector.fs.host.digest-test
    'corevector.fs.watch.driver-test])

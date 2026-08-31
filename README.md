@@ -18,6 +18,34 @@ decision log: art/corevector-fs#1 (clj-tools-fs#1).
 
 One source tree (`.cljc`, zero-dep core) runs unmodified on all three.
 
+## Case folding (`:case-mode :auto`)
+
+Whether `Readme.md` and `README.md` are one file or two is a property of the
+mounted volume, not of the OS — an APFS volume can be either, and a mount
+below your root can differ from it. So `check` and `select` take a
+`:case-mode`, and `:auto` answers it by *probing*, without writing anything:
+
+```clojure
+(fs/check snap plan {:case-mode :auto :host h :root root})
+;; case-collision conflicts appear only if this volume actually folds
+
+(fs/probe-folding h root)
+;; => {:tier :unicode :evidence {:ascii :folds :unicode :folds} :dir "/…"}
+```
+
+The probe reads names already in the directory, `lstat`s a differently-cased
+spelling of each and compares `(dev, ino)` identity — no create/stat/unlink
+dance in a tree you have not decided to touch. It runs once per `check` call,
+not once per comparison.
+
+Two rules worth knowing. Ties break toward the **wider** fold: over-folding
+costs a spurious conflict you can see and dismiss, under-folding silently
+loses a file, so `:ascii` is reported only on positive evidence that a
+non-ASCII name did *not* fold. And a directory with nothing to probe (empty,
+or no cased names) is `:unknown`, which `:auto` **throws** on rather than
+defaulting — pass an explicit `:case-mode` there. See
+`corevector.fs.folding` for the known limits, normalization included.
+
 ## Crash recovery
 
 `apply!` takes an optional `:journal path` (`path` outside the tree being

@@ -15,6 +15,11 @@
                                 ; segments (0 for a direct child of the
                                 ; snapshot root)
 
+  `:case-mode :auto` is deliberately *not* accepted here: resolving it
+  means probing a real volume, and this namespace stays host-free.
+  `corevector.fs/select` resolves it (via `corevector.fs.folding`) and
+  passes the concrete mode down — see art/corevector-fs#29.
+
   `compile-selector` takes an AST and an opts map (`{:case :sensitive}` —
   `:sensitive` (default, exact match), `:ascii` (ASCII-only case-folded
   match), or `:unicode` (see `corevector.fs.selector/fold-unicode`, only

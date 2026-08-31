@@ -9,9 +9,13 @@
   `subtree`, the op constructors, `check` `resolve-conflicts` `simulate`
   `dry-run`, `select`) is pure data manipulation with zero IO of its own,
   which is what lets this whole namespace load and run unmodified on JVM
-  Clojure, Babashka, and clz."
+  Clojure, Babashka, and clz. One opt-in exception: `check` and `select`
+  read the filesystem when — and only when — passed `:case-mode :auto`,
+  which has to probe the volume to answer at all (art/corevector-fs#29).
+  They still never write."
   (:require [corevector.fs.differ :as differ]
             [corevector.fs.editor :as editor]
+            [corevector.fs.folding :as folding]
             [corevector.fs.hash :as hash]
             [corevector.fs.host :as host]
             [corevector.fs.journal :as journal]
@@ -270,7 +274,40 @@
 (def utimes plan/utimes)
 (def symlink plan/symlink)
 (def canonical-order plan/canonical-order)
-(def check plan/check)
+
+(defn check
+  "`plan/check` plus `:case-mode :auto` resolution — the conflict scan
+  itself is that function, unchanged; see its docstring for opts, the
+  conflict shapes and the zero-IO contract.
+
+  `:auto` (charter decision 12, art/corevector-fs#29) is the one opt-in
+  exception to that zero-IO contract, and the reason `check` is a `defn`
+  here rather than a re-export: resolving it calls
+  `corevector.fs.folding/probe`, which reads `(:root opts)`'s directory
+  listing and `lstat`s a few differently-cased spellings of names already
+  in it. Nothing is written. The probe runs **once per call**, not once
+  per comparison, and its answer describes that one directory — a volume
+  mounted deeper in the tree can fold differently.
+
+  `:auto` requires `:host` and `:root` in opts, and throws when the probe
+  cannot tell (an empty or all-uncased root): see `folding/resolve-case-mode`
+  for why neither default is safe. When it resolves to `:unicode` and the
+  caller passed no `:fold`, `folding/default-fold` is supplied — `:auto`
+  did the IO to earn the answer, so it must not then fail on a missing
+  fold fn."
+  ([snap plan] (plan/check snap plan {}))
+  ([snap plan {:keys [case-mode fold host root] :as opts}]
+   (if (not= case-mode :auto)
+     (plan/check snap plan opts)
+     (let [h (or host (throw (ex-info "fs/check: :case-mode :auto requires :host in opts" {:opts opts})))
+           root (or root (throw (ex-info "fs/check: :case-mode :auto requires :root in opts" {:opts opts})))
+           resolved (folding/resolve-case-mode :auto h root)]
+       (plan/check snap plan (cond-> (assoc opts :case-mode resolved)
+                                (and (= resolved :unicode) (nil? fold))
+                                (assoc :fold folding/default-fold)))))))
+
+(def probe-folding folding/probe)
+(def resolve-case-mode folding/resolve-case-mode)
 (def resolve-conflicts plan/resolve-conflicts)
 (def simulate plan/simulate)
 (def dry-run plan/dry-run)
@@ -284,9 +321,19 @@
 (defn select
   "`(fs/select snap ast)` / `(fs/select snap ast opts)` — filter
   `(fs/entries snap)` by selector AST `ast`. See `corevector.fs.selector`
-  for the AST grammar and `:case` opts."
+  for the AST grammar and `:case-mode` opts.
+
+  `:case-mode :auto` is resolved here exactly as in `check` above (probe
+  once, via `:host` + `:root` in opts) and never reaches
+  `corevector.fs.selector`, which stays host-free by design."
   ([snap ast] (selector/select (entries snap) ast))
-  ([snap ast opts] (selector/select (entries snap) ast opts)))
+  ([snap ast {:keys [case-mode host root] :as opts}]
+   (let [opts (if (= case-mode :auto)
+                (let [h (or host (throw (ex-info "fs/select: :case-mode :auto requires :host in opts" {:opts opts})))
+                      root (or root (throw (ex-info "fs/select: :case-mode :auto requires :root in opts" {:opts opts})))]
+                  (assoc opts :case-mode (folding/resolve-case-mode :auto h root)))
+                opts)]
+     (selector/select (entries snap) ast opts))))
 
 ;; ---------------------------------------------------------------------
 ;; apply!
