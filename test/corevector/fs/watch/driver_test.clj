@@ -7,6 +7,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [corevector.fs.host :as host]
             [corevector.fs.host.jvm :as jvm]
+            [corevector.fs.watch :as watch]
             [corevector.fs.watch.driver :as driver]))
 
 (defn- tmp-dir! []
@@ -129,3 +130,71 @@
   (testing "the only tier that exists today; a native adapter would raise
   this capability without changing anything a consumer sees"
     (is (= :poll (:watch-tier (host/capabilities (jvm/host)))))))
+
+;; ---------------------------------------------------------------------
+;; :attrs? — content-truth deltas. Needs a Host with real :hash-algs, so
+;; it lives here rather than in the portable suite's fake-Host world.
+
+(defn- set-mtime! [path ms]
+  (java.nio.file.Files/setLastModifiedTime
+   (java.nio.file.Paths/get path (make-array String 0))
+   (java.nio.file.attribute.FileTime/fromMillis ms)))
+
+(deftest attrs-puts-a-hash-on-every-file-entry
+  (with-tmp-tree [root]
+    (.mkdir (java.io.File. (str root "/d")))
+    (spit (str root "/d/a.txt") "hello")
+    (let [w (watch/watcher {:host (jvm/host) :root root :attrs? true})
+          snap (watch/snap w)]
+      (is (string? (:hash (get snap "d/a.txt"))))
+      (is (nil? (:hash (get snap "d"))) "dirs are not content-hashed"))))
+
+(deftest hash-in-same-catches-a-rewrite-the-default-ladder-cannot
+  (testing "same size, same mtime, different bytes — the one case only a
+  content hash can see, and exactly what the README promises :attrs? for"
+    (with-tmp-tree [root]
+      (spit (str root "/a.txt") "aaaaa")
+      (set-mtime! (str root "/a.txt") 1000000)
+      (let [opts {:host (jvm/host) :root root :attrs? true :same [:type :size :hash]}
+            plain (watch/watcher (dissoc opts :attrs? :same))
+            w (watch/watcher opts)]
+        (spit (str root "/a.txt") "bbbbb")
+        (set-mtime! (str root "/a.txt") 1000000)
+        (is (watch/delta-empty? (second (watch/poll! plain)))
+            "the default ladder sees nothing: same type, size, mtime, mode")
+        (let [[_ d] (watch/poll! w)]
+          (is (= ["a.txt"] (keys (:changed d)))))))))
+
+(deftest a-shared-cache-survives-across-polls
+  (with-tmp-tree [root]
+    (spit (str root "/a.txt") "hello")
+    (spit (str root "/b.txt") "world")
+    (let [cache (atom {})
+          w (watch/watcher {:host (jvm/host) :root root :attrs? true :cache cache})
+          after-baseline (count @cache)
+          [w' _] (watch/poll! w)]
+      (is (= 2 after-baseline) "one memo entry per file, keyed on file identity")
+      (is (= after-baseline (count @cache))
+          "a quiet tree re-hashes nothing: every poll is a cache hit")
+      (spit (str root "/c.txt") "third")
+      (watch/poll! w')
+      (is (= 3 (count @cache)) "only the new file was hashed"))))
+
+(deftest attrs-survive-a-hinted-partial-rescan
+  (testing "a subtree rescan re-roots with-attrs onto the subdir, and the
+  cache — keyed on file identity, not path — still hits across the two"
+    (with-tmp-tree [root]
+      (.mkdir (java.io.File. (str root "/d")))
+      (spit (str root "/d/a.txt") "hello")
+      (let [cache (atom {})
+            w (watch/watcher {:host (jvm/host) :root root :mode :hinted
+                              :attrs? true :cache cache :same [:type :size :hash]})]
+        (spit (str root "/d/b.txt") "second")
+        (let [[w' d] (watch/poll! (watch/hint w {:kind :touched :path "d"}))]
+          (is (= ["d/b.txt"] (keys (:entered d))))
+          (is (string? (:hash (get (watch/snap w') "d/b.txt")))
+              "the spliced-in subtree entries carry hashes too")
+          (is (string? (:hash (get (watch/snap w') "d/a.txt")))
+              "and the untouched sibling keeps the one it already had")
+          (is (= 2 (count @cache))
+              "a.txt was not re-hashed by the partial rescan"))))))

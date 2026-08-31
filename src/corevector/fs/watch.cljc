@@ -96,7 +96,8 @@
   "`(old-snap, new-snap) -> {:entered {path entry} :exited {path entry}
   :changed {path {:from old-entry :to new-entry}}}`, all three sorted-maps
   — the delta contract every consumer of this namespace sees, and the only
-  thing `poll!` computes.
+  thing `poll!` computes. (`poll!` adds a fourth key, `:full?`, saying
+  which rescan produced the delta; `diff` itself never does.)
 
   A path is `:changed` when it exists on both sides and the two entries
   differ on any key in `:same` (default `default-same`); missing keys
