@@ -67,6 +67,7 @@
   is a plain sorted-map slice."
   [snap dir-path]
   (into (sorted-map)
+        (map identity)
         (concat (when-let [e (get snap dir-path)] [[dir-path e]])
                 (subseq snap >= (str dir-path "/") < (str dir-path "/￿")))))
 

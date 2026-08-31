@@ -13,6 +13,7 @@
   `:oracle` alias), and `bb test` shares this exact `suites` var, so it
   must never end up needing test.check on bb's classpath."
   (:require [clojure.test :as t]
+            corevector.fs.fs-test
             corevector.fs.selector-test
             corevector.fs.plan-test
             corevector.fs.editor-test
@@ -27,7 +28,8 @@
             corevector.fs.watch.driver-test))
 
 (def suites
-  ['corevector.fs.selector-test
+  ['corevector.fs.fs-test
+   'corevector.fs.selector-test
    'corevector.fs.plan-test
    'corevector.fs.editor-test
    'corevector.fs.differ-test

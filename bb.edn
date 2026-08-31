@@ -8,4 +8,7 @@
   ;; absent rather than failing.
   relational {:doc      "Run the optional fs/relation suite on Babashka"
               :extra-paths ["../corevector-relational/src"]
-              :task     (exec 'corevector.fs.relational-runner/-main)}}}
+              :task     (exec 'corevector.fs.relational-runner/-main)}
+  dirspec {:doc      "Run the optional dirspec suite on Babashka"
+           :extra-paths ["../corevector-parsers/src"]
+           :task     (exec 'corevector.fs.dirspec-runner/-main)}}}

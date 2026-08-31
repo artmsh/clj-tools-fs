@@ -29,6 +29,7 @@ echo "── clz ─────────────────────
 # replay-test, hash-test and watch-test still run here: none of them needs
 # anything host-specific (watch-test drives a fake in-memory Host).
 clz_out=$(clz -L src -L test test \
+  test/corevector/fs/fs_test.cljc \
   test/corevector/fs/selector_test.cljc \
   test/corevector/fs/plan_test.cljc \
   test/corevector/fs/editor_test.cljc \
@@ -62,6 +63,23 @@ else
   echo "$clz_rel_out" | tail -3
   if ! echo "$clz_rel_out" | grep -Eq '^Ran [1-9][0-9]* tests\.$' ||
      ! echo "$clz_rel_out" | grep -q ' 0 failures, 0 errors'; then
+    fail=1
+  fi
+fi
+
+echo
+echo "── dirspec (optional dep) ─────────────────"
+# Same shape as the fs/relation leg above, over corevector-parsers.
+ds_root=../corevector-parsers
+if [ ! -d "$ds_root" ]; then
+  echo "skipped — $ds_root not checked out"
+else
+  clojure -M:dirspec || fail=1
+  bb dirspec || fail=1
+  clz_ds_out=$(clz -L src -L test -L "$ds_root/src" script/clz-dirspec.clj 2>&1) || fail=1
+  echo "$clz_ds_out" | tail -3
+  if ! echo "$clz_ds_out" | grep -Eq '^Ran [1-9][0-9]* tests\.$' ||
+     ! echo "$clz_ds_out" | grep -q ' 0 failures, 0 errors'; then
     fail=1
   fi
 fi
