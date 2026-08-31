@@ -45,6 +45,28 @@ if ! echo "$clz_out" | grep -Eq '^Ran [1-9][0-9]* tests\.$' ||
 fi
 
 echo
+echo "── fs/relation (optional dep) ─────────────"
+# corevector.fs.relational is the one namespace with a dependency, and it
+# is optional (art/corevector-fs#7): it has its own alias, its own test
+# runner and its own legs here, so a checkout without the sibling library
+# still runs a full green suite. Skipped, not failed, when it is absent.
+rel_root=../corevector-relational
+if [ ! -d "$rel_root" ]; then
+  echo "skipped — $rel_root not checked out"
+else
+  clojure -M:relational || fail=1
+  bb relational || fail=1
+  # Script mode, not `clz test`: the latter ignores -L and resolves from
+  # the CWD only (art/clz#328), so it cannot see the sibling checkout.
+  clz_rel_out=$(clz -L src -L test -L "$rel_root/src" script/clz-relational.clj 2>&1) || fail=1
+  echo "$clz_rel_out" | tail -3
+  if ! echo "$clz_rel_out" | grep -Eq '^Ran [1-9][0-9]* tests\.$' ||
+     ! echo "$clz_rel_out" | grep -q ' 0 failures, 0 errors'; then
+    fail=1
+  fi
+fi
+
+echo
 if [ "$fail" -eq 0 ]; then
   echo "all runtimes green"
 else
