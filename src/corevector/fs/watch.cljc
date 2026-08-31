@@ -121,7 +121,9 @@
                  (assoc-in acc [:changed p] {:from o :to n})
                  :else acc)))
            empty-delta
-           (into (sorted-set) (concat (keys old) (keys new))))))
+           ;; `reduce conj`, not `into`: 2-arity `into` goes through a
+           ;; transient on clz and hands back an *unsorted* set (art/clz#327).
+           (reduce conj (sorted-set) (concat (keys old) (keys new))))))
 
 (defn delta-empty?
   "True when `delta` reports nothing at all — the common case for a poll

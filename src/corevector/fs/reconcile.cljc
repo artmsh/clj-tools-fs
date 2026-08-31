@@ -195,7 +195,10 @@
           protect? (any-glob-pred protect)
           src-f (into (sorted-map) (filter (fn [[p _]] (included? p))) src-snap)
           roots (clean-subtree-roots src-f dst-snap)
-          candidate-paths (->> (into (sorted-set) (concat (keys src-f) (keys dst-snap)))
+          ;; `reduce conj`, not `into`: 2-arity `into` goes through a
+          ;; transient on clz and hands back an *unsorted* set (art/clz#327),
+          ;; which would silently reorder the ops this reduce emits.
+          candidate-paths (->> (reduce conj (sorted-set) (concat (keys src-f) (keys dst-snap)))
                                 (remove #(covered? roots %)))
           {:keys [ops warnings]}
           (reduce (fn [acc p] (process-path acc src-root protect? extraneous same p (get src-f p) (get dst-snap p)))
