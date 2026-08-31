@@ -343,13 +343,23 @@
     :eps acc
     :none acc
     :seq (materialize-node (nth norm 2) dir (materialize-node (nth norm 1) dir acc))
-    ;; `[:? x]` and `[:* x]` are satisfied by nothing, and `[:alt ...]`
-    ;; has no canonical branch — a skeleton scaffolds only what the spec
-    ;; *requires*, so an optional or alternative piece is recorded as a
-    ;; note and left out. `[:+ x]` normalizes to `[:seq x [:star x]]`, so
-    ;; its one mandatory occurrence is still built.
+    ;; `[:* x]` is satisfied by nothing, so a skeleton leaves it out and
+    ;; says so. (`[:+ x]` normalizes to `[:seq x [:star x]]`, so its one
+    ;; mandatory occurrence is still built and only the tail is skipped.)
     :star (update acc :notes conj {:kind :skipped :reason :repetition :spec norm})
-    :or (update acc :notes conj {:kind :skipped :reason :alternation :spec norm})
+    ;; An alternation is not optional: `[:alt a b]` requires exactly one
+    ;; of its branches, so building neither would hand back a skeleton
+    ;; that is knowably non-conformant. The left branch is taken, matching
+    ;; the derivative engine's own documented tie-break (left `choice`
+    ;; branches before right), and the choice is recorded rather than
+    ;; hidden. `[:? x]` normalizes to `[:or x [:eps]]` — there the empty
+    ;; branch *is* a legal answer, and it is the one taken.
+    :or (let [[_ a b] norm]
+          (if (or (= [:eps] a) (= [:eps] b))
+            (update acc :notes conj {:kind :skipped :reason :optional :spec norm})
+            (materialize-node a dir
+                              (update acc :notes conj
+                                      {:kind :chose-left :reason :alternation :spec norm}))))
     :m (let [[tag glob & [sub]] (second norm)]
          (cond
            (not (literal? glob))
@@ -376,12 +386,17 @@
 
   Only what the spec *requires* is built: a mandatory `[:dir …]` becomes
   an `fs/mkdir`, a mandatory `[:file …]` an empty `fs/write`. Everything
-  else — optional and repeated pieces, alternations, and any matcher whose
-  glob is a pattern rather than a name — is skipped and recorded in
-  `notes`, because \"which of these would you like\" is the caller's
-  question. The result is conformant only when the spec's optional parts
-  are genuinely optional; `notes` says what was left out so that is
-  checkable rather than assumed.
+  else — optional and repeated pieces, and any matcher whose glob is a
+  pattern rather than a name — is skipped and recorded in `notes`, because
+  \"which of these would you like\" is the caller's question.
+
+  An alternation is the exception, because it is not optional: `[:alt a
+  b]` requires one of its branches, so skipping it would return a
+  skeleton that is knowably non-conformant. The left branch is built and
+  the choice recorded. That leaves exactly one note that means the result
+  will *not* conform — `:non-literal-glob` — so a spec whose matchers are
+  all literal names materializes into a tree that conforms to it, however
+  many optional, repeated or alternative parts it has.
 
   Throws on an invalid spec — unlike `conform`, which is asked about
   someone else's tree and answers with data. A spec the caller wrote

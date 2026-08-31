@@ -84,6 +84,12 @@
     (is (:ok? (ds/conform (snap "project.clj" (file 1)) s)))
     (is (not (:ok? (ds/conform (snap "deps.edn" (file 1) "project.clj" (file 1)) s))))))
 
+(deftest symlinks-are-matched-by-their-own-tag
+  (let [s (snap "link" {:type :symlink :size 1 :mtime-ms 1 :mode 511 :target "x"})]
+    (is (:ok? (ds/conform s {:entries [:cat [:symlink "*"]]})))
+    (is (not (:ok? (ds/conform s {:entries [:cat [:file "*"]]}))))
+    (is (:ok? (ds/conform s {:entries [:cat [:entry "*"]]})))))
+
 (deftest a-type-mismatch-is-a-violation-not-a-near-miss
   (is (not (:ok? (ds/conform (snap "src" (file 1)) {:entries [:cat [:dir "src"]]}))))
   (is (:ok? (ds/conform (snap "src" (dir)) {:entries [:cat [:dir "src"]]})))
@@ -153,6 +159,29 @@
     (is (= [:mkdir :write] (mapv :op plan)))
     (is (= ["a" "b"] (mapv :path plan)))))
 
+(defn- build [plan]
+  (reduce (fn [m op]
+            (assoc m (:path op) (if (= :mkdir (:op op)) (dir) (file 0))))
+          (sorted-map)
+          plan))
+
+(deftest a-materialized-skeleton-conforms-whenever-every-glob-is-a-name
+  (testing ":non-literal-glob is the only note that means the skeleton
+  will not conform — optional, repeated and alternative parts are all
+  handled in a way the spec accepts"
+    ;; Spec order is sorted-name order, as everywhere else in dirspec —
+    ;; a skeleton can only conform if the names the spec asks for happen
+    ;; to sort the way it lists them. That is the spec author's job, not
+    ;; `materialize`'s.
+    (let [spec {:entries [:cat [:? [:file "README.md"]]
+                               [:file "deps.edn"]
+                               [:* [:file "extra"]]
+                               [:alt [:file "m"] [:file "n"]]
+                               [:dir "src" {:entries [:+ [:file "core.clj"]]}]]}
+          plan (ds/materialize spec)]
+      (is (not (contains? (set (map :reason (ds/notes plan))) :non-literal-glob)))
+      (is (:ok? (ds/conform (build plan) spec))))))
+
 (deftest a-materialized-skeleton-conforms-when-the-spec-is-literal
   (let [spec {:entries [:cat [:file "deps.edn"]
                              [:dir "src" {:entries [:cat [:file "core.clj"]]}]]}
@@ -170,9 +199,17 @@
                                              [:* [:file "*.clj"]]
                                              [:alt [:file "a"] [:file "b"]]
                                              [:file "*.edn"]]})]
-    (is (= ["deps.edn"] (mapv :path plan)))
-    (is (= #{:repetition :alternation :non-literal-glob}
-           (set (map :reason (ds/notes plan)))))))
+    (is (= ["deps.edn" "a"] (mapv :path plan))
+        "the alternation is built — it is required, not optional")
+    (is (= #{:optional :repetition :alternation :non-literal-glob}
+           (set (map :reason (ds/notes plan)))))
+    (is (= #{:chose-left}
+           (set (map :kind (filter #(= :alternation (:reason %)) (ds/notes plan)))))
+        "and the branch it picked is recorded, not hidden")))
+
+(deftest an-alternation-picks-the-left-branch
+  (testing "matching the derivative engine's own tie-break"
+    (is (= ["a"] (mapv :path (ds/materialize {:entries [:alt [:file "a"] [:file "b"]]}))))))
 
 (deftest materialize-roots-anywhere
   (is (= ["sub/a"] (mapv :path (ds/materialize {:entries [:cat [:dir "a"]]} "sub")))))

@@ -364,9 +364,10 @@ not touched at all — a poll it cannot see costs it nothing.
 The suite asserts the property that actually matters: after every single edit
 in a sequence, the stepped view equals one recomputed from scratch.
 
-Verified end to end on JVM Clojure, Babashka and clz against a real temp
-tree — the outputs above are that run's. art/corevector-fs#7, `fs/relation`
-slice.
+Ran end to end on JVM Clojure and Babashka against a real temp tree — the
+outputs above are that run's; the suite behind them is green on clz too (the
+walkthrough itself is not, it opens a real directory through JVM interop).
+art/corevector-fs#7, `fs/relation` slice.
 
 ## Typed filestores (`dirspec`)
 
@@ -446,12 +447,22 @@ under a failure would be guesses.
 A plan, in `fs/canonical-order`, for `fs/apply!` to run — the same zero-IO
 shape `fs/plan-diff` and `fs/reconcile` have, so a skeleton can be inspected
 or `fs/dry-run`'d before anything touches a disk. Only what the spec
-*requires* is built; optional and repeated pieces, alternations, and any
-matcher whose glob is a pattern rather than a name are left out and listed by
-`ds/notes`, because "which of these did you want" is the caller's question.
+*requires* is built; optional and repeated pieces, and any matcher whose glob
+is a pattern rather than a name, are left out and listed by `ds/notes`,
+because "which of these did you want" is the caller's question.
 
-Verified end to end on JVM Clojure, Babashka and clz against a real temp
-tree — the outputs above are that run's. art/corevector-fs#7, dirspec slice.
+An alternation is the exception, because it is not optional — `[:alt a b]`
+requires one of its branches, so skipping it would hand back a skeleton that
+is knowably non-conformant. The left branch is built (the derivative engine's
+own tie-break) and the choice recorded. That leaves exactly one note meaning
+"this will not conform", `:non-literal-glob`, so a spec whose matchers are all
+literal names materializes into a tree that conforms to it — asserted in the
+suite, not asserted by this paragraph.
+
+Ran end to end on JVM Clojure and Babashka against a real temp tree — the
+outputs above are that run's; the suite behind them is green on clz too (the
+walkthrough itself is not, it opens a real directory through JVM interop).
+art/corevector-fs#7, dirspec slice.
 
 ## Running the tests
 
