@@ -235,69 +235,59 @@
     (:rm :rmdir) (:path op)
     nil))
 
-(defn- reassign [indexed-group sorted-group]
-  ;; indexed-group and sorted-group are both seqs of [orig-idx op]; returns
-  ;; {orig-idx -> op} placing sorted-group's ops back into indexed-group's
-  ;; original index slots, in sorted-group's order.
-  (into {} (map (fn [[orig-idx _] [_ new-op]] [orig-idx new-op]) indexed-group sorted-group)))
+(defn- group-of [op]
+  (case (:op op)
+    :mkdir :mkdir
+    (:rm :rmdir) :removal
+    nil))
+
+(defn- run-lengths
+  "`plan` split into maximal runs of consecutive ops in the same group
+  (`:mkdir`, `:removal`, or nil for everything else) -> seq of vectors."
+  [plan]
+  (partition-by group-of plan))
 
 (defn canonical-order
-  "Reorder `plan`: `:mkdir` ops among themselves depth-ascending (parents
-  before children), `:rm`/`:rmdir` ops among themselves depth-descending
-  (children before parents), everything else keeps its original relative
-  position. Both reorderings are stable (equal-depth ops keep their
-  original relative order) and every op stays in the slot it started in —
-  only the *order among a group's own ops* changes, so a non-mkdir/rm/rmdir
-  op never moves."
+  "Reorder `plan`: consecutive `:mkdir` ops depth-ascending (parents before
+  children), consecutive `:rm`/`:rmdir` ops depth-descending (children
+  before parents), everything else untouched. Stable (equal-depth ops keep
+  their original relative order) and idempotent.
+
+  Only ops *adjacent* to each other are reordered, and only among their own
+  kind — which is what makes this pass safe to run over any plan, including
+  one an op scheduler already ordered by dependency (`schedule`). Two
+  adjacent removals can only ever constrain each other child-before-parent
+  (an `rmdir` needs its directory empty), and two adjacent mkdirs only
+  parent-before-child; both are exactly what the depth sorts produce, and
+  with no op in between there is nothing else the swap could reorder
+  against. Sorting a group *across* the whole plan would not be safe: a
+  removal hoisted over an intervening `mv` or `write` that needs its path
+  present (or absent) is art/corevector-fs#22 in miniature."
   [plan]
-  (let [indexed (vec (map-indexed vector plan))
-        mkdirs (filter #(= :mkdir (:op (second %))) indexed)
-        removals (filter #(#{:rm :rmdir} (:op (second %))) indexed)
-        depth-of (comp path-depth primary-depth-path second)
-        sorted-mkdirs (sort-by depth-of mkdirs)
-        sorted-removals (sort-by depth-of (fn [a b] (compare b a)) removals)
-        slot->op (merge (reassign mkdirs sorted-mkdirs)
-                         (reassign removals sorted-removals))]
-    (mapv (fn [[idx op]] (get slot->op idx op)) indexed)))
+  (let [depth-of (comp path-depth primary-depth-path)]
+    (vec (mapcat (fn [run]
+                   (case (group-of (first run))
+                     :mkdir (sort-by depth-of run)
+                     :removal (sort-by depth-of (fn [a b] (compare b a)) run)
+                     run))
+                 (run-lengths plan)))))
 
 ;; ---------------------------------------------------------------------
-;; implied parent mkdirs — shared by `corevector.fs.differ/plan-diff` and
-;; `corevector.fs.reconcile/reconcile` (art/corevector-fs#6): both diff
-;; algorithms can emit a create-ish op targeting a path whose parent isn't
+;; path helpers used by the scheduler below (`schedule`), which is where
+;; implied parent mkdirs now come from: both diff algorithms
+;; (`corevector.fs.differ/plan-diff`, `corevector.fs.reconcile/reconcile`)
+;; can emit a create-ish op targeting a path whose parent isn't
 ;; independently known to exist yet (charter design example 6:
-;; bulk-restructure moves/creates into a not-yet-existing parent), so both
-;; need the same "walk every create op's ancestor chain, mkdir whatever
-;; isn't already a directory or already mkdir'd in this same plan" pass.
+;; bulk-restructure moves/creates into a not-yet-existing parent), and
+;; `schedule` synthesizes those mkdirs against the virtual snapshot at the
+;; point the op actually runs rather than against the pre-plan one — the
+;; art/corevector-fs#22 fix that retired the old `implied-mkdirs` pass.
 
 (defn ancestor-chain
   "`path`'s ancestors, nearest first, stopping before the snapshot root
   (`\"\"`)."
   [path]
   (->> path (iterate parent-path) rest (take-while #(not= % ""))))
-
-(defn op-target
-  "The single path `op` would newly create, or nil for an op that doesn't
-  (`:rm`/`:rmdir`/`:chmod`/`:utimes` create nothing; `:copy`'s target is
-  `:to`, same as `:write`/`:symlink`)."
-  [op]
-  (case (:op op)
-    (:mv :copy) (:to op)
-    (:write :symlink :mkdir) (:path op)
-    nil))
-
-(defn implied-mkdirs
-  "Every ancestor of every create-ish op's target in `ops` that isn't
-  already a directory in `old` (a snapshot) and isn't already `mkdir`'d by
-  `ops` itself — as a vector of `mkdir` ops, unordered (callers run this
-  through `canonical-order` regardless)."
-  [ops old]
-  (let [targets (into (sorted-set) (keep op-target) ops)
-        ;; eager 2-arg mapcat, not the 1-arg transducer form: clz's
-        ;; mapcat builtin only supports (mapcat f coll), not (mapcat f).
-        needed (into (sorted-set) (mapcat ancestor-chain targets))
-        already-dir? (fn [p] (= :dir (:type (get old p))))
-        already-mkdir (into #{} (comp (filter #(= :mkdir (:op %))) (map :path)) ops)]
-    (mapv mkdir (remove #(or (already-dir? %) (contains? already-mkdir %)) needed))))
 
 ;; ---------------------------------------------------------------------
 ;; pure snapshot algebra (shared by `check` and `simulate`)
@@ -408,6 +398,114 @@
         no-children? (or (not= kind :empty-dir)
                           (empty? (subseq snap >= (str path "/") < (str path "/￿"))))]
     (kind-satisfied? kind entry no-children? hash)))
+
+(defn pre-holds?
+  "Do all of `op`'s `:pre` clauses hold against snapshot `snap`? The
+  snapshot-side reading of a precondition, sharing `kind-satisfied?`'s
+  semantics with `check` and with `corevector.fs/apply!`'s live check."
+  [snap op]
+  (every? #(clause-holds? snap %) (:pre op)))
+
+;; ---------------------------------------------------------------------
+;; schedule: dependency-correct op ordering (art/corevector-fs#22)
+;;
+;; `canonical-order` is a *syntactic* pass: it depth-sorts adjacent mkdirs
+;; and adjacent removals and knows nothing about a snapshot. That is all a
+;; hand-written plan needs, but a diff algorithm (`differ/plan-diff`,
+;; `reconcile/reconcile`) assembles ops from several independent passes and
+;; has to interleave them so that each op's `:pre` actually holds when it
+;; runs. Both used to do that by asserting a fixed shape — every removal
+;; first, then every mkdir, then the rest, with implied parent mkdirs
+;; derived from the *old* snapshot — which is wrong exactly when an earlier
+;; op in the same plan already changed the path in question (#22): `rm a`
+;; hoisted ahead of the `mv a c` that needs "a" present, or a `mkdir a`
+;; synthesized for a parent that a `mv e a` in the same plan creates.
+;;
+;; `schedule` derives the order instead, by threading a virtual snapshot:
+;; place the earliest op whose `:pre` already holds, apply it, repeat, and
+;; emit a parent `mkdir` only at the moment an op turns out to need one.
+;; Removals-first and mkdir-parents-first fall out of that rather than
+;; being imposed.
+;;
+;; `check`, `simulate`, `dry-run` and `apply!` all re-run `canonical-order`
+;; over whatever plan they are handed, so a scheduled order has to survive
+;; that pass unbroken. It does, because `canonical-order` only reorders
+;; *adjacent* same-kind ops (see its docstring) — and `schedule` runs it
+;; once itself on the way out, so what it returns is already a fixed point.
+
+(defn- failing-clauses [snap op]
+  (remove #(clause-holds? snap %) (:pre op)))
+
+(defn- missing-ancestor-mkdirs
+  "The `mkdir` ops that would make `path` a directory in `snap`, parents
+  first — or nil if any link in that chain is occupied by a non-dir, a
+  conflict no `mkdir` can fix (`check` reports it instead)."
+  [snap path]
+  (reduce (fn [acc p]
+            (let [entry (get snap p)]
+              (cond
+                (= :dir (:type entry)) acc
+                (nil? entry) (conj acc (mkdir p))
+                :else (reduced nil))))
+          []
+          (reverse (cons path (ancestor-chain path)))))
+
+(defn- jit-mkdirs
+  "The parent `mkdir`s that would make every failing `:pre` clause of `op`
+  hold, parents first — or nil if `op` fails for any other reason."
+  [snap op]
+  (let [bad (failing-clauses snap op)]
+    (when (and (seq bad) (every? #(= :dir (:kind %)) bad))
+      (let [ms (reduce (fn [acc clause]
+                         (if-let [ms (missing-ancestor-mkdirs snap (:path clause))]
+                           (into acc ms)
+                           (reduced nil)))
+                       []
+                       bad)]
+        (when (seq ms)
+          (mapv mkdir (distinct (map :path ms))))))))
+
+(defn- pick
+  "Index of the earliest op in `pool` whose `:pre` already holds against
+  `snap`, or nil. An index loop rather than `keep-indexed`: clz has no
+  `keep-indexed`."
+  [snap pool]
+  (loop [i 0]
+    (when (< i (count pool))
+      (if (pre-holds? snap (nth pool i))
+        i
+        (recur (inc i))))))
+
+(defn schedule
+  "Order `ops` into a plan whose every op's `:pre` holds when it runs,
+  against a virtual snapshot threaded from `old`, synthesizing parent
+  `mkdir`s just in time for the ops that need them. Returns a plan in
+  `canonical-order` (which it is already a fixed point of, except for a
+  genuinely unsatisfiable input).
+
+  Total, like the diff algorithms that call it: ops that can never become
+  satisfiable are appended in their original relative order rather than
+  dropped or thrown on, so `check` still gets to report every conflict.
+  This is `differ/plan-diff`'s and `reconcile/reconcile`'s op-ordering
+  pass; it replaces both the old removals-then-mkdirs-then-rest partition
+  and the `old`-snapshot-based `implied-mkdirs` call (art/corevector-fs#22)."
+  [ops old]
+  (loop [pool (vec ops) snap old out []]
+    (if (empty? pool)
+      (canonical-order out)
+      (if-let [i (pick snap pool)]
+        (let [op (nth pool i)]
+          (recur (into (subvec pool 0 i) (subvec pool (inc i)))
+                 (apply-op-to-snapshot snap op)
+                 (conj out op)))
+        ;; nothing is placeable as-is: the usual reason is a create-ish op
+        ;; whose parent directory nobody in the plan makes, so make it here
+        ;; — at this point, where the virtual snapshot already reflects
+        ;; everything placed before it.
+        (let [mkdirs (first (keep #(jit-mkdirs snap %) pool))]
+          (if mkdirs
+            (recur pool (reduce apply-op-to-snapshot snap mkdirs) (into out mkdirs))
+            (canonical-order (into out pool))))))))
 
 (defn- fold-key [case-mode fold-fn path]
   (case case-mode

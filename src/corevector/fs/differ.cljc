@@ -227,10 +227,10 @@
 ;; ---------------------------------------------------------------------
 ;; public API
 ;;
-;; implied parent mkdirs (charter design example 6: fs/move into a
-;; not-yet-existing parent is allowed at the value-editor level) are
-;; `plan/implied-mkdirs` — shared with `corevector.fs.reconcile`, see that
-;; fn's docstring.
+;; op ordering, including implied parent mkdirs (charter design example 6:
+;; fs/move into a not-yet-existing parent is allowed at the value-editor
+;; level), is `plan/schedule` — shared with `corevector.fs.reconcile`, see
+;; that fn's docstring.
 
 (defn plan-diff
   "`(old-snap, desired-snap) -> plan`. See namespace docstring for the
@@ -259,21 +259,16 @@
         {attr-ops :ops attr-warnings :warnings} (common-diff old-b desired-b common-b)
 
         base-ops (vec (concat ops1 ops2 del-ops create-ops attr-ops))
-        implied (plan/implied-mkdirs base-ops old)
-        combined (into base-ops implied)
-        ;; canonical-order only reorders :mkdir ops among themselves (and
-        ;; :rm/:rmdir among themselves) — it never hoists an op across a
-        ;; slot it wasn't already in. Every mkdir here (implied or an
-        ;; explicit create) must run before anything that could target a
-        ;; path under it, and every removal must run before a same-path
-        ;; create that follows it (a write-content overwrite is exactly
-        ;; `rm p` then `write p`) — so removals go first, then mkdirs,
-        ;; then everything else, *before* canonical-order sees the plan;
-        ;; canonical-order then fixes up depth order within each group.
-        removals (vec (filter #(#{:rm :rmdir} (:op %)) combined))
-        mkdirs (vec (filter #(= :mkdir (:op %)) combined))
-        others (vec (remove #(#{:rm :rmdir :mkdir} (:op %)) combined))
-        fused (plan/fuse (plan/canonical-order (into removals (into mkdirs others))))
+        ;; `plan/schedule` does the whole op-ordering pass: it threads a
+        ;; virtual snapshot from `old` through the assembled ops, placing
+        ;; each one only once its own `:pre` holds and synthesizing parent
+        ;; mkdirs at the moment they're needed. That subsumes what used to
+        ;; be a removals-then-mkdirs-then-rest partition plus an
+        ;; `old`-snapshot-based `plan/implied-mkdirs` call — both of which
+        ;; reasoned about a path's state against `old` rather than against
+        ;; what earlier ops in this same plan already did to it
+        ;; (art/corevector-fs#22).
+        fused (plan/fuse (plan/schedule base-ops old))
         all-warnings (vec (concat warnings2 create-warnings attr-warnings))]
     (vary-meta fused assoc ::warnings all-warnings)))
 

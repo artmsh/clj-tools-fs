@@ -20,27 +20,15 @@
   Each candidate edit is validated against the *live*, already-edited snap
   (same shape as `oracle-gen/try-gen-op`'s validate-against-running-state
   discipline) — i.e. exactly the preconditions the real
-  `corevector.fs.editor` functions themselves enforce (`from` present,
-  `to` absent) — plus one deliberate, narrower restriction: once a path has
-  been the `:from` or `:to` of a `move`/`rewrite-names`, no later
-  `write-content` may target it, and no later `move`/`rewrite-names` may
-  target it as `:to` again. That's not an editor precondition — every one
-  of these sequences is legal `editor` input — it's excluding a known
-  correctness gap in `corevector.fs.differ`'s `plan-diff`, tracked as
-  art/corevector-fs#22: `plan-diff`'s removals-first op reorder (and,
-  separately, `plan/implied-mkdirs`) both reason about a path's presence
-  against the *old* snapshot, not against what an earlier op in the same
-  emitted plan already did to it, so a `write-content`/`move` that reuses a
-  path a prior `move` touched can emit a plan `simulate` doesn't actually
-  converge on. mv-chains (`move a b` then `move b c`, i.e. reusing a path
-  only as a chained `:from`) are exempt from the restriction and stay
-  generated — a real shape `plan-diff` is contracted to converge on, and
-  does. \"Vacate, then write to the vacated path\" (`move d f` then
-  `write-content d ...`) is a real shape too — `differ.cljc`'s
-  `consume-intents` was fixed to converge on it (art/corevector-fs#6) — but
-  falls under the write-content restriction above and so is excluded from
-  this sweep; it's pinned instead as a standalone unit regression in
-  `differ-test`."
+  `corevector.fs.editor` functions themselves enforce (`from` present, `to`
+  absent), and nothing beyond them: every legal `editor` sequence is fair
+  game, including the path-reuse shapes (`move a b` then `write-content a`,
+  `move a b` then `move c a`) this generator used to hold back. Those were
+  excluded while `plan-diff`'s op ordering reasoned about a path's state
+  against the *old* snapshot rather than against what earlier ops in the
+  same emitted plan had already done to it (art/corevector-fs#22); ordering
+  is now derived by `plan/schedule` against a threaded virtual snapshot, so
+  the restriction is gone and the sweep covers them."
   (:require [clojure.string :as str]
             [corevector.fs.editor :as editor]
             [corevector.fs.oracle-gen :as og]
@@ -107,63 +95,54 @@
 (def ^:private op-kinds [:move :rename :write])
 
 (defn- try-gen-edit
-  "-> `[state edit-or-nil touches]`, `edit` a `(fn [snap] -> snap')` (or
-  `nil` if this draw didn't land on a valid candidate against the current,
+  "-> `[state edit-or-nil]`, `edit` a `(fn [snap] -> snap')` (or `nil` if
+  this draw didn't land on a valid candidate against the current,
   already-edited `snap` — skipped, not retried, same discard-and-move-on
-  shape as `oracle-gen/try-gen-op`) and `touches` the `:from`/`:to` paths
-  (possibly empty) `edit` adds to the running `touched` set. `touched` is
-  the set of paths any earlier `move`/`rewrite-names` in this sequence has
-  used as `:from` or `:to` — see the namespace docstring for why
-  `write-content` and a `move`'s `:to` avoid it while a `move`'s `:from`
-  (mv-chains) doesn't have to."
-  [state snap touched]
+  shape as `oracle-gen/try-gen-op`)."
+  [state snap]
   (let [[state kind] (draw-nth state op-kinds)
         present (vec (keys snap))]
     (case kind
       :move
       (if (empty? present)
-        [state nil #{}]
+        [state nil]
         (let [[state from] (draw-nth state present)
               [state to] (gen-new-path state snap from)]
-          (if (or (nil? to) (= to from) (contains? touched to))
-            [state nil #{}]
-            [state #(editor/move % from to) #{from to}])))
+          (if (or (nil? to) (= to from))
+            [state nil]
+            [state #(editor/move % from to)])))
 
       :rename
       (if (empty? present)
-        [state nil #{}]
+        [state nil]
         (let [[state from] (draw-nth state present)
               parent (plan/parent-path from)
               [state name2] (draw-nth state names)
               to (if (= parent "") name2 (str parent "/" name2))]
-          (if (or (= to from) (contains? snap to) (contains? touched to))
-            [state nil #{}]
-            [state #(editor/rewrite-names % from name2) #{from to}])))
+          (if (or (= to from) (contains? snap to))
+            [state nil]
+            [state #(editor/rewrite-names % from name2)])))
 
       :write
-      (let [non-dir (vec (filter #(and (not= :dir (:type (get snap %)))
-                                        (not (contains? touched %)))
-                                  present))
+      (let [non-dir (vec (filter #(not= :dir (:type (get snap %))) present))
             [state overwrite?] (draw state 2)]
         (if (and (pos? overwrite?) (seq non-dir))
           (let [[state path] (draw-nth state non-dir)
                 [state content] (gen-content state)]
-            [state #(editor/write-content % path content) #{}])
+            [state #(editor/write-content % path content)])
           (let [[state path] (gen-new-path state snap nil)]
-            (if (or (nil? path) (contains? touched path))
-              [state nil #{}]
+            (if (nil? path)
+              [state nil]
               (let [[state content] (gen-content state)]
-                [state #(editor/write-content % path content) #{}]))))))))
+                [state #(editor/write-content % path content)]))))))))
 
 (defn- gen-edits [state old]
   (let [[state n] (draw state 6)]
-    (loop [state state, i 0, snap old, touched #{}]
+    (loop [state state, i 0, snap old]
       (if (= i n)
         [state snap]
-        (let [[state edit touches] (try-gen-edit state snap touched)]
-          (if edit
-            (recur state (inc i) (edit snap) (into touched touches))
-            (recur state (inc i) snap touched)))))))
+        (let [[state edit] (try-gen-edit state snap)]
+          (recur state (inc i) (if edit (edit snap) snap)))))))
 
 (defn gen-case
   "-> `{:old snap :desired snap}`, deterministic in `seed`. `desired`

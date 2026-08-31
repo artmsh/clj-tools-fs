@@ -157,12 +157,16 @@ fixed) a real `consume-intents` bug: a `write-content` reoccupying a path
 an earlier `move` in the same log had vacated used to check `old` for
 whether it needed a preceding `rm`, instead of the log's own running
 state; that shape is now pinned as a dedicated regression test and stays
-in the sweep. One narrower shape stays out of the sweep and is tracked as
-its own open issue, art/corevector-fs#22: a `write-content`/`move` reusing
-a path any *other* `move` in the same log already touched can still hit
-an op-ordering bug in `plan-diff` itself (its removals-first reorder, and
-separately `plan/implied-mkdirs`, both reason about `old`, not about what
-an earlier op in the same emitted plan already did).
+in the sweep. It also surfaced a second, separate bug — op *ordering*
+rather than intent consumption (art/corevector-fs#22): `plan-diff`'s
+removals-first reorder, and its implied-parent-mkdir pass, both reasoned
+about `old` rather than about what an earlier op in the same emitted plan
+had already done, so reusing a path an earlier `move` touched could emit a
+plan `simulate` never converged on. Ordering is now derived by
+`plan/schedule`, which threads a virtual snapshot through the assembled
+ops — placing each only once its own `:pre` holds, and synthesizing a
+parent `mkdir` at the moment one turns out to be missing — so the sweep
+excludes no legal edit sequence at all.
 
 ## Mirror (`fs/reconcile`)
 
