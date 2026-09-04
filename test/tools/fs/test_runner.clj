@@ -1,12 +1,14 @@
 (ns tools.fs.test-runner
-  "Entry point for `clojure -M:test` and `bb test`. clz runs the portable
-  namespaces (everything here except `tools.fs.host.jvm-test`, which
-  needs a real JVM `Host`; `tools.fs.host.digest-test`, which needs
-  `tools.fs.host.digest` — not `.cljc`, see its own docstring; and
-  `tools.fs.watch.driver-test`, which needs a real thread, same
-  fencing reason as the namespace it tests) through its own `clz test`
-  runner directly — see `script/test-all.sh`
-  for the exact file list.
+  "Entry point for `clojure -M:test` and `bb test`. clz runs everything
+  here except `tools.fs.host.jvm-test` (needs `java.nio.file`),
+  `tools.fs.host.digest-test` (needs `tools.fs.host.digest` — not
+  `.cljc`, see its own docstring) and `tools.fs.watch.driver-test`
+  (needs a real thread, same fencing reason as the namespace it tests),
+  plus `tools.fs.host.clz-test`, which only clz can run — through its own
+  `clz test` runner directly; see `script/test-all.sh` for the exact file
+  list. `tools.fs.host.clz-test` is deliberately absent from `suites`
+  below for the mirror-image reason `jvm-test` is absent from clz's list:
+  every assertion in it bottoms out in a clz builtin.
 
   test.check-based property testing (`tools.fs.oracle-runner`) is
   deliberately not in `suites`: it's a JVM-only test-scope dep (deps.edn's

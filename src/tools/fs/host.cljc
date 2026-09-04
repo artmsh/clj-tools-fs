@@ -6,12 +6,13 @@
   caller as `(:host opts)`.
 
   Reference implementation: `tools.fs.host.jvm` (JVM Clojure + Babashka,
-  both run on a JVM and share it). No clz implementation yet — clz's `clz.fs`
-  namespace has no lstat-level primitives (mode/ino/dev/nlink, or a
-  non-follow `exists?`); see art/clj-tools-fs#1 decision 13 and
-  art/clz#152's follow-ups. Code in this file and in `tools.fs`,
-  `tools.fs.plan`, `tools.fs.selector` must stay host-adapter-free
-  so it keeps loading and running on clz regardless.")
+  both run on a JVM and share it). Second implementation:
+  `tools.fs.host.clz`, on the lstat-level primitives art/clz#341 added
+  for exactly this protocol — art/clj-tools-fs#1 decision 13's last leg,
+  art/clj-tools-fs#28. Both are plain `.clj`, and code in this file and in
+  `tools.fs`, `tools.fs.plan`, `tools.fs.selector` must stay
+  host-adapter-free so it keeps loading and running on every host
+  regardless of which adapter (if any) the caller supplies.")
 
 (defprotocol Host
   "All paths are absolute strings, host-native separators (`/`). `Host`

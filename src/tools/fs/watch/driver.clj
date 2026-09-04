@@ -7,7 +7,7 @@
   neither. `tools.fs.host.digest` is fenced off from the portable
   core for exactly this shape of reason. Everything that decides *what a
   change is* lives in `tools.fs.watch` and stays portable; this file
-  only decides *when to look*, so a clz host loses the background loop
+  only decides *when to look*, so the clz host loses the background loop
   (call `watch/poll!` from whatever scheduler it has) and loses nothing
   about the semantics.
 
