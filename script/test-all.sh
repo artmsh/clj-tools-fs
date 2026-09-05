@@ -20,15 +20,33 @@ bb test || fail=1
 
 echo
 echo "── clz ────────────────────────────────────"
-# Portable namespaces only — no tools.fs.host.jvm-test (needs a real
-# JVM Host clz doesn't have yet, art/clj-tools-fs#1 decision 13), no
+# No tools.fs.host.jvm-test (needs java.nio.file), no
 # tools.fs.host.digest-test (needs tools.fs.host.digest, not
 # .cljc — clz's runtime has no int-array yet, see that ns's docstring),
 # no tools.fs.watch.driver-test (needs a real thread — clz has none,
 # art/clj-tools-fs#7), and no oracle-runner (test.check is JVM-only).
-# replay-test, hash-test and watch-test still run here: none of them needs
+# replay-test, hash-test and watch-test run here: none of them needs
 # anything host-specific (watch-test drives a fake in-memory Host).
+#
+# tools.fs.host.clz-test — the real-Host leg, art/clj-tools-fs#28 — is
+# added below only when this runner's clz actually carries the art/clz#341
+# primitives (clz v49+). Gated rather than unconditional because deploying
+# a new clz to all three CI runners is a separate step from merging this
+# repo, and a stale binary should skip that one namespace, not redden a
+# leg that is otherwise genuinely green. Same skip-don't-fail shape as the
+# two optional-dependency legs further down.
+# A plain string, not an array: macOS still ships bash 3.2, where
+# "${arr[@]}" on an *empty* array trips `set -u`. These paths never contain
+# spaces, so word-splitting an unquoted variable is the portable spelling.
+clz_host_test=""
+if clz -e '(fs/lstat "/")' >/dev/null 2>&1; then
+  clz_host_test=test/tools/fs/host/clz_test.clj
+else
+  echo "   host.clz-test skipped — this clz predates art/clz#341 (needs v49+)"
+fi
+# shellcheck disable=SC2086  # deliberate split: empty means "no extra file"
 clz_out=$(clz -L src -L test test \
+  $clz_host_test \
   test/tools/fs/fs_test.cljc \
   test/tools/fs/selector_test.cljc \
   test/tools/fs/plan_test.cljc \

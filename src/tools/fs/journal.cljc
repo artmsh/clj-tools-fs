@@ -2,9 +2,10 @@
   "Append-only crash journal + its advisory per-journal lockfile (art/
   clj-tools-fs#5, charter decision 4). Pure record format (EDN, one map
   per line); all IO goes through `Host`, the same seam `tools.fs`
-  itself uses, so this loads on clz too even though nothing here is ever
-  exercised there in practice — `Host` is JVM-only (no clz adapter yet,
-  see `tools.fs.host`'s docstring).
+  itself uses, so this loads and runs on every host — including clz,
+  which has had a real adapter since art/clj-tools-fs#28
+  (`tools.fs.host.clz`) and exercises the journal, its lockfile and
+  trash-staged `rm` for real in `tools.fs.host.clz-test`.
 
   Journal path is always explicit (`apply!`/`recover!`'s `:journal` opt)
   and must live *outside* the tree it's journaling: `fs/snapshot` and

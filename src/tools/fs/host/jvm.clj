@@ -10,9 +10,11 @@
   it is what keeps clz's leg of the suite green.
 
   Not to be confused with the `tools.fs.host/Host` abstraction itself
-  being JVM-only forever: it's a protocol precisely so a future clz adapter
-  (blocked on new Zig builtins, art/clj-tools-fs#1 decision 13) can satisfy
-  it without touching this namespace."
+  being JVM-only: it's a protocol precisely so the clz adapter
+  (`tools.fs.host.clz`, art/clj-tools-fs#1 decision 13 / #28) can satisfy
+  it without touching this namespace — which is how it was written, and
+  how it turned up two contracts this file only claimed to honour (see
+  `rename!` and `write-bytes-durably!` below)."
   (:require [clojure.string :as str]
             [tools.fs.hash :as hash]
             [tools.fs.host.digest :as digest])
@@ -81,20 +83,37 @@
     :barrier (do (fsync-file! written-path)
                  (fsync-dir! (.getParent written-path)))))
 
+(defn- fsync-content! [^Path p durability]
+  (when (not= :none durability) (fsync-file! p)))
+
+(defn- fsync-entry! [^Path published durability]
+  (when (= :barrier durability) (fsync-dir! (.getParent published))))
+
 (defn- tmp-sibling [^Path target]
   (let [dir (.getParent target)
         name (str (.getFileName target))]
     (.resolve dir (str "." name ".clj-tools-fs-tmp." (System/nanoTime)))))
 
 (defn- write-bytes-durably! [^Path target ^bytes bytes durability]
+  ;; Order matters and is easy to get subtly wrong (art/clj-tools-fs#28):
+  ;; the tmp file's *content* is fsync'd before it is published, and the
+  ;; parent directory *after*. Syncing the directory first — which this did
+  ;; until #28, by calling `apply-durability!` on the tmp path — persists
+  ;; nothing about a rename that has not happened yet, so a crash between
+  ;; the two could leave `:barrier` having promised a durable entry that
+  ;; isn't one. The clz adapter's `fs/write-atomic!` sits on the same
+  ;; discipline; this is the JVM half agreeing with it.
   (let [tmp (tmp-sibling target)]
     (try
       (with-open [ch (Files/newByteChannel tmp (into-array StandardOpenOption
                                                              [StandardOpenOption/CREATE_NEW
                                                               StandardOpenOption/WRITE]))]
         (.write ^java.nio.channels.FileChannel ch (java.nio.ByteBuffer/wrap bytes)))
-      (apply-durability! tmp durability)
+      (fsync-content! tmp durability)
+      ;; no REPLACE_EXISTING: `Files/move` itself is the no-replace check
+      ;; `write-file!`/`copy-file!` document.
       (Files/move tmp target no-copy-opts)
+      (fsync-entry! target durability)
       (catch Throwable t
         (Files/deleteIfExists tmp)
         (throw t)))))
@@ -131,8 +150,23 @@
     nil)
 
   (rename! [_ from to]
-    (Files/move (->path from) (->path to)
-                (into-array CopyOption [java.nio.file.StandardCopyOption/ATOMIC_MOVE]))
+    ;; ATOMIC_MOVE without REPLACE_EXISTING is plain POSIX `rename(2)`,
+    ;; which *always* clobbers — so this silently violated the protocol's
+    ;; documented no-replace contract until art/clj-tools-fs#28 surfaced it
+    ;; while writing the clz adapter. Guarded with an lstat pre-check
+    ;; rather than a truly atomic primitive because there isn't one that
+    ;; works here: `renameat2(RENAME_NOREPLACE)`/`renamex_np(RENAME_EXCL)`
+    ;; are unportable and unexposed by `java.nio.file`, and the
+    ;; `link(2)`+`unlink(2)` trick clz's `fs/write-atomic!` uses cannot
+    ;; move a *directory*, which `:mv` routinely does. The check is racy in
+    ;; the abstract; keeping single-writer-ness is the journal lockfile's
+    ;; job, and both hosts now agree, which is what decision 15's cross-host
+    ;; oracle replay actually tests.
+    (let [dest (->path to)]
+      (when (Files/exists dest ^"[Ljava.nio.file.LinkOption;" no-follow)
+        (throw (java.nio.file.FileAlreadyExistsException. (str to))))
+      (Files/move (->path from) dest
+                  (into-array CopyOption [java.nio.file.StandardCopyOption/ATOMIC_MOVE])))
     nil)
 
   (chmod! [_ path mode]

@@ -9,8 +9,11 @@
   port is) that clz's runtime doesn't support yet — probed directly
   (`int-array` is an undefined var under clz v48). `tools.fs.hash`
   is the portable alg-tag layer that clz (and everything else) can load
-  regardless; decision 13 already has clz getting its own accelerated
-  implementation later, via Zig std.crypto, not a port of this one.
+  regardless; decision 13's clz host does not fall back to this namespace
+  at all — `tools.fs.host.clz` calls clz's own `crypto/blake3` /
+  `fs/hash-file`, accelerated in Zig (art/clz#341), and
+  `tools.fs.host.clz-test` pins those against this implementation's
+  values so the two stay in agreement.
 
   BLAKE3: unkeyed default-hash mode only (`tools.fs` never needs
   keyed_hash or derive_key) operating on a fully-materialized byte

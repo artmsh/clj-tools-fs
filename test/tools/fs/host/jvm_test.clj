@@ -1,9 +1,11 @@
 (ns tools.fs.host.jvm-test
   "Real-disk integration tests for the JVM `Host` adapter. Plain `.clj`,
   loaded by both `clojure -M:test` and `bb test` (both are JVMs with
-  `java.nio.file`) — but never by clz (no adapter yet), which is why this
-  lives outside the portable `.cljc` core and its own test files."
-  (:require [clojure.test :refer [deftest is testing]]
+  `java.nio.file`) — but never by clz, which has its own adapter and its
+  own `tools.fs.host.clz-test`. That fencing is why this lives outside the
+  portable `.cljc` core and its test files."
+  (:require [clojure.edn]
+            [clojure.test :refer [deftest is testing]]
             [tools.fs :as fs]
             [tools.fs.hash :as hash]
             [tools.fs.host :as host]
@@ -11,6 +13,7 @@
             [tools.fs.host.jvm :as jvm]
             [tools.fs.journal :as journal]
             [tools.fs.oracle-gen :as og]
+            [tools.fs.oracle-replay :as replay]
             [tools.fs.plan :as plan]))
 
 (defn- tmp-dir! []
@@ -880,3 +883,85 @@
         (do (is (not ok?))
             (is (= [:case-collision] (mapv :conflict conflicts))))
         (is ok? "on a case-sensitive volume the two names are simply two files")))))
+
+;; ---------------------------------------------------------------------
+;; contracts this adapter did not actually honour until art/clj-tools-fs#28
+;; (found while writing the clz adapter against the same protocol)
+
+(deftest read-file-answers-nil-for-a-missing-path-and-for-a-dangling-symlink
+  ;; `read-file` follows, so a dangling symlink resolves to a missing path
+  ;; and answers nil, not a throw — `journal/journal-state` asks "is there
+  ;; a journal at all?" this way. Pinned on both hosts (clz's `slurp`
+  ;; raises FileNotFound there, which its adapter swallows the same way).
+  (with-tmp-tree [root]
+    (let [h (jvm/host)]
+      (is (nil? (host/read-file h (str root "/nope"))))
+      (host/make-symlink! h (str root "/dangling") "nowhere")
+      (is (nil? (host/read-file h (str root "/dangling"))))
+      (spit (str root "/a.txt") "hello")
+      (is (= "hello" (host/read-file h (str root "/a.txt")))))))
+
+(deftest rename-is-no-replace
+  ;; `Files/move` with ATOMIC_MOVE and no REPLACE_EXISTING is plain POSIX
+  ;; `rename(2)`, which clobbers silently — so this adapter contradicted
+  ;; the protocol's documented "throws if `to` already exists" until #28.
+  ;; The clz adapter has the identical guard; agreeing here is what makes
+  ;; the cross-host corpus replay below a real comparison.
+  (with-tmp-tree [root]
+    (let [h (jvm/host)]
+      (spit (str root "/a.txt") "A")
+      (spit (str root "/b.txt") "B")
+      (is (thrown? java.nio.file.FileAlreadyExistsException
+                   (host/rename! h (str root "/a.txt") (str root "/b.txt"))))
+      (is (= "A" (slurp (str root "/a.txt"))) "source untouched")
+      (is (= "B" (slurp (str root "/b.txt"))) "destination not clobbered")
+      (host/rename! h (str root "/a.txt") (str root "/c.txt"))
+      (is (= "A" (slurp (str root "/c.txt")))))))
+
+(deftest rename-refuses-a-destination-that-is-a-dangling-symlink
+  ;; the guard is an lstat, i.e. never-follow: a link pointing at nothing
+  ;; still occupies the name.
+  (with-tmp-tree [root]
+    (let [h (jvm/host)]
+      (spit (str root "/a.txt") "A")
+      (host/make-symlink! h (str root "/dangling") "nowhere")
+      (is (thrown? java.nio.file.FileAlreadyExistsException
+                   (host/rename! h (str root "/a.txt") (str root "/dangling"))))
+      (is (= :symlink (:type (host/lstat h (str root "/dangling"))))))))
+
+(deftest barrier-fsyncs-the-parent-directory-after-the-publish-not-before
+  ;; `write-bytes-durably!` used to apply :barrier to the *tmp* path
+  ;; before renaming it into place, so the directory fsync persisted
+  ;; nothing about a rename that had not happened yet. The order is now
+  ;; content-fsync -> publish -> dir-fsync, matching what clz's
+  ;; `fs/write-atomic!` does. The reordering itself is only observable by
+  ;; cutting power mid-write, so this is a regression guard on the parts
+  ;; that *are* reachable: :barrier still completes, still writes the real
+  ;; bytes, and still leaves no tmp sibling behind — the ways a careless
+  ;; reordering would break in userspace.
+  (with-tmp-tree [root]
+    (let [h (jvm/host)
+          opts {:host h :durability :barrier}]
+      (is (= :barrier (:durability-max (fs/host-capabilities h))))
+      (is (= :ok (:status (fs/apply! root [(fs/mkdir "sub") (fs/write "sub/a.txt" "durable")] opts))))
+      (is (= "durable" (slurp (str root "/sub/a.txt"))))
+      ;; and no tmp sibling survived either write
+      (is (= ["a.txt"] (host/list-dir h (str root "/sub")))))))
+
+;; ---------------------------------------------------------------------
+;; the oracle over the committed corpus, against a real filesystem
+;; (art/clj-tools-fs#28, charter decision 15). Shares
+;; `tools.fs.oracle-replay` verbatim with the clz leg — same seeds, same
+;; comparison, three hosts.
+
+(def ^:private corpus-path "test/tools/fs/oracle_corpus.edn")
+
+(deftest oracle-corpus-replays-against-a-real-jvm-filesystem
+  (testing "apply! + re-snapshot ≡ simulate ≡ the corpus' recorded projection"
+    (doseq [{:keys [seed expected]} (clojure.edn/read-string (slurp corpus-path))]
+      (with-tmp-tree [root]
+        (let [{:keys [applied match? real]} (replay/run-seed (jvm/host) root seed)]
+          (is (= :ok (:status applied)) (str "seed " seed " applied"))
+          (is match? (str "seed " seed ": real tree diverged from simulate"))
+          (is (= expected real)
+              (str "seed " seed ": real tree diverged from the recorded projection")))))))

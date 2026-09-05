@@ -10,13 +10,27 @@ decision log: art/clj-tools-fs#1 (clj-tools-fs#1).
 
 ## Hosts
 
-| Host          | Status      |
-| ------------- | ----------- |
-| JVM Clojure   | reference   |
-| Babashka      | supported   |
-| clz | supported |
+Every syscall goes through a `tools.fs.host/Host` adapter, supplied by the
+caller as `(:host opts)`. The core — `tools.fs`, `plan`, `selector`, the
+differ, `folding`, the journal record format — is pure `.cljc` with no IO of
+its own, and runs unmodified on all three runtimes.
 
-One source tree (`.cljc`, zero-dep core) runs unmodified on all three.
+| Host          | Status    | Adapter                | `:durability-max` | `:hash-algs`        | `:parallel-hash?` |
+| ------------- | --------- | ---------------------- | ----------------- | ------------------- | ----------------- |
+| JVM Clojure   | reference | `tools.fs.host.jvm`    | `:barrier`        | vendored BLAKE3, JDK SHA-256 | yes      |
+| Babashka      | supported | `tools.fs.host.jvm`    | `:barrier`        | same (bb is a JVM)  | yes               |
+| clz | supported | `tools.fs.host.clz` | `:barrier` | Zig-accelerated BLAKE3 + SHA-256 | no — clz has no threads |
+
+The two adapters are separate plain `.clj` files, never required from the
+`.cljc` core, so each runtime loads only the one it can run. clz's sits on
+the lstat-level primitives art/clz#341 (clz#341)
+added for this protocol (clz v49+); on an older clz the core still loads and
+`script/test-all.sh` skips that one leg rather than failing it.
+
+The oracle — `apply!` + re-snapshot ≡ `simulate` — is replayed over the same
+committed corpus against a *real* filesystem on every host
+(`tools.fs.oracle-replay`, driven from each host's own test namespace), which
+is what keeps "supported" from meaning "loads".
 
 ## Case folding (`:case-mode :auto`)
 
@@ -284,8 +298,8 @@ Babashka and clz alike, and is tested with a fake clock and no threads.
 
 The interval loop lives in `tools.fs.watch.driver` — plain `.clj`,
 JVM/bb only, since a loop needs a thread and a sleep (same fencing as
-`tools.fs.host.digest`). A clz host keeps every semantic and just
-calls `poll!` from whatever scheduler it has.
+`tools.fs.host.digest`). The clz host (`tools.fs.host.clz`) keeps
+every semantic and just calls `poll!` from whatever scheduler it has.
 
 ```clojure
 (require '[tools.fs.watch.driver :as live])
@@ -502,8 +516,9 @@ art/clj-tools-fs#7, dirspec slice.
 script/test-all.sh
 ```
 
-Four legs by default — JVM Clojure, its test.check oracle, Babashka and clz —
-plus three more for each optional companion — `fs/relation` when a
+Four legs by default — JVM Clojure, its test.check oracle, Babashka and clz
+(whose leg picks up `tools.fs.host.clz-test` when the runner's clz is v49+,
+and says so when it skips it) — plus three more for each optional companion — `fs/relation` when a
 `../corevector-relational` checkout is present, dirspec when
 `../corevector-parsers` is. Without them those sections report `skipped` and
 the rest still runs green.
