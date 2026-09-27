@@ -14,10 +14,10 @@
   *arity and alternation*, and writing it as a bag of predicates loses
   precisely that: nothing stops two `deps.edn`s. A regular language says
   it once and says it exactly. Matching is done by
-  corevector-parsers' Brzozowski derivative engine — an **optional
+  clj-tools-parsers' Brzozowski derivative engine — an **optional
   dependency**, one-way like `tools.fs.relational`'s: nothing in the
   core requires this namespace, so a consumer who never loads it never
-  sees corevector-parsers on the classpath.
+  sees clj-tools-parsers on the classpath.
 
   **Entries are the alphabet.** The derivative engine parses strings of
   Unicode scalars, and a directory's entries are not scalars. So each
@@ -47,7 +47,7 @@
   (:require [clojure.string :as str]
             [tools.fs.plan :as plan]
             [tools.fs.selector :as selector]
-            [corevector.parsers.derivative :as d]))
+            [tools.parsers.derivative :as d]))
 
 ;; ---------------------------------------------------------------------
 ;; Spec normalization
@@ -288,7 +288,7 @@
   both sorted-maps keyed by the same paths the snapshot uses, so the error
   tree is read exactly like the tree it describes. `:reason` is one of
   `:no-match`, `:invalid-spec`, `:alphabet-exhausted`,
-  `:corevector.parsers.derivative/state-limit-exceeded`, or
+  `:tools.parsers.derivative/state-limit-exceeded`, or
   `:not-a-directory`.
 
   `opts`: `:max-states`, passed straight through to the engine (per input

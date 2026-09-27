@@ -59,7 +59,7 @@ clz_out=$(clz -L src -L test test \
   test/tools/fs/watch_test.cljc \
   test/tools/fs/folding_test.cljc 2>&1) || fail=1
 echo "$clz_out" | tail -4
-if ! echo "$clz_out" | grep -Eq '^Ran [1-9][0-9]* tests\.$' ||
+if ! echo "$clz_out" | grep -Eq '^Ran [1-9][0-9]* tests[ .]' ||
    ! echo "$clz_out" | grep -q ' 0 failures, 0 errors'; then
   fail=1
 fi
@@ -80,7 +80,7 @@ else
   # the CWD only (art/clz#328), so it cannot see the sibling checkout.
   clz_rel_out=$(clz -L src -L test -L "$rel_root/src" script/clz-relational.clj 2>&1) || fail=1
   echo "$clz_rel_out" | tail -3
-  if ! echo "$clz_rel_out" | grep -Eq '^Ran [1-9][0-9]* tests\.$' ||
+  if ! echo "$clz_rel_out" | grep -Eq '^Ran [1-9][0-9]* tests[ .]' ||
      ! echo "$clz_rel_out" | grep -q ' 0 failures, 0 errors'; then
     fail=1
   fi
@@ -88,8 +88,8 @@ fi
 
 echo
 echo "── dirspec (optional dep) ─────────────────"
-# Same shape as the fs/relation leg above, over corevector-parsers.
-ds_root=../corevector-parsers
+# Same shape as the fs/relation leg above, over clj-tools-parsers.
+ds_root=../clj-tools-parsers
 if [ ! -d "$ds_root" ]; then
   echo "skipped — $ds_root not checked out"
 else
@@ -97,7 +97,7 @@ else
   bb dirspec || fail=1
   clz_ds_out=$(clz -L src -L test -L "$ds_root/src" script/clz-dirspec.clj 2>&1) || fail=1
   echo "$clz_ds_out" | tail -3
-  if ! echo "$clz_ds_out" | grep -Eq '^Ran [1-9][0-9]* tests\.$' ||
+  if ! echo "$clz_ds_out" | grep -Eq '^Ran [1-9][0-9]* tests[ .]' ||
      ! echo "$clz_ds_out" | grep -q ' 0 failures, 0 errors'; then
     fail=1
   fi
