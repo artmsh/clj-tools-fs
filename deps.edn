@@ -20,10 +20,10 @@
                              {:local/root "../corevector-relational"}}
                :main-opts   ["-m" "tools.fs.relational-runner"]}
   ;; dirspec (art/clj-tools-fs#7), the second optional companion — same
-  ;; shape as :relational, over corevector-parsers' derivative engine.
+  ;; shape as :relational, over clj-tools-parsers' derivative engine.
   :dirspec {:extra-paths ["test"]
-            :extra-deps  {corevector/parsers
-                          {:local/root "../corevector-parsers"}}
+            :extra-deps  {tools/parsers
+                          {:local/root "../clj-tools-parsers"}}
             :main-opts   ["-m" "tools.fs.dirspec-runner"]}
   :oracle {:extra-paths ["test"]
            :extra-deps  {org.clojure/test.check {:mvn/version "1.1.1"}}

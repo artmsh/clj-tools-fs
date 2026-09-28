@@ -420,7 +420,7 @@ art/clj-tools-fs#7, `fs/relation` slice.
 `tools.fs.dirspec` says what a directory tree is *allowed to contain*,
 the way `clojure.spec`'s `s/cat` says what a sequence is allowed to contain —
 as a regular expression, here over a directory's entries in sorted-name
-order. It is the second optional dependency ([corevector-parsers][par], the
+order. It is the second optional dependency ([clj-tools-parsers][par], the
 Brzozowski derivative engine), wired exactly like `fs/relation`'s: its own
 alias, runner and skippable legs, and nothing in the core requires it.
 
@@ -520,7 +520,7 @@ Four legs by default — JVM Clojure, its test.check oracle, Babashka and clz
 (whose leg picks up `tools.fs.host.clz-test` when the runner's clz is v49+,
 and says so when it skips it) — plus three more for each optional companion — `fs/relation` when a
 `../corevector-relational` checkout is present, dirspec when
-`../corevector-parsers` is. Without them those sections report `skipped` and
+`../clj-tools-parsers` is. Without them those sections report `skipped` and
 the rest still runs green.
 
 ## License

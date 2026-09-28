@@ -10,5 +10,5 @@
               :extra-paths ["../corevector-relational/src"]
               :task     (exec 'tools.fs.relational-runner/-main)}
   dirspec {:doc      "Run the optional dirspec suite on Babashka"
-           :extra-paths ["../corevector-parsers/src"]
+           :extra-paths ["../clj-tools-parsers/src"]
            :task     (exec 'tools.fs.dirspec-runner/-main)}}}

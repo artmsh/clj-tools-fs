@@ -1,6 +1,6 @@
 (ns tools.fs.dirspec-test
   "Tests for the optional dirspec companion (art/clj-tools-fs#7). Not in
-  `tools.fs.test-runner` — it needs corevector-parsers on the
+  `tools.fs.test-runner` — it needs clj-tools-parsers on the
   classpath. See `tools.fs.dirspec-runner`."
   (:require [clojure.test :refer [deftest is testing]]
             [tools.fs.dirspec :as ds]))
@@ -139,7 +139,7 @@
                       (range 40))
           r (ds/conform big {:entries [:* [:file "*.clj"]]} "" {:max-states 2})]
       (is (not (:ok? r)))
-      (is (= :corevector.parsers.derivative/state-limit-exceeded
+      (is (= :tools.parsers.derivative/state-limit-exceeded
              (:reason (get (:errors r) "")))))))
 
 ;; ---------------------------------------------------------------------
