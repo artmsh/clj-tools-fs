@@ -109,6 +109,31 @@
     (host/make-dir! h (str root "/d"))
     (is (= ["a.txt" "d"] (sort (host/list-dir h root))))))
 
+(deftest batched-walk-snapshots-exactly-what-the-per-entry-walk-does
+  ;; `(clz/host)` batches through `fs/list-dir-stat` on clz v51+; the same
+  ;; record with batching off takes `tools.fs/snapshot`'s per-entry path.
+  ;; Every entry kind the walk distinguishes is here, symlinks of all three
+  ;; flavours included, since `:target` is where the two paths differ most.
+  (if-not (clz/batched-walk?)
+    (println "   batched-walk test skipped — this clz predates art/clz#352 (needs v51+)")
+    (with-tmp-tree [root]
+      (host/make-dir! h (str root "/d"))
+      (host/make-dir! h (str root "/d/e"))
+      (host/make-dir! h (str root "/empty"))
+      (spit (str root "/a.txt") "hello")
+      (spit (str root "/d/e/deep.txt") "x")
+      (host/make-symlink! h (str root "/to-file") "a.txt")
+      (host/make-symlink! h (str root "/d/to-dir") "e")
+      (host/make-symlink! h (str root "/dangling") "nope")
+      (let [batched (fs/snapshot root {:host (clz/->ClzHost true)})
+            per-entry (fs/snapshot root {:host (clz/->ClzHost false)})]
+        (is (= ["a.txt" "d" "d/e" "d/e/deep.txt" "d/to-dir" "dangling" "empty" "to-file"]
+               (keys batched)))
+        (is (= per-entry batched))
+        (is (= "nope" (:target (fs/get-entry batched "dangling"))))
+        (is (= [["a.txt" (host/lstat h (str root "/a.txt"))]]
+               (filter #(= "a.txt" (first %)) (host/list-dir-stat h root))))))))
+
 (deftest realpath-and-read-link-are-the-only-following-primitives
   (with-tmp-tree [root]
     (spit (str root "/a.txt") "hello")

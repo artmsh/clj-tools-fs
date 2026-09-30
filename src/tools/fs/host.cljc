@@ -147,3 +147,21 @@
     slice 3): a directory's aggregate hash is computed by combining its
     already-known children hashes into a canonical string and hashing
     *that*, not by rereading any file's bytes a second time."))
+
+(defprotocol DirStat
+  "Optional batched readdir+stat, the fourth builtin charter
+  art/clj-tools-fs#1 decision 13 asked of the clz runtime. A `Host` that
+  also satisfies this lets `tools.fs/snapshot` read a directory's children
+  in one call instead of `list-dir` then one `lstat` (plus one `read-link`
+  per symlink) per child. A `Host` that does not is walked per-entry, and
+  that walk is the reference semantics this must reproduce exactly."
+
+  (list-dir-stat [host path]
+    "Every child directly under directory `path` as a `[name entry]` pair,
+    in unspecified order: `name` a basename as `list-dir` answers it,
+    `entry` exactly what `lstat` would answer for that child, plus
+    `:target` (what `read-link` would answer) on a `:symlink`. A child that
+    vanishes between the directory read and its stat is omitted, as the
+    per-entry walk omits one whose `lstat` answers nil. nil means this host
+    cannot batch after all (its runtime lacks the primitive), and the
+    caller falls back to the per-entry walk."))

@@ -28,18 +28,31 @@
 
 (defn- join [rel name] (if (= rel "") name (str rel "/" name)))
 
-(defn- walk! [h abs-root rel acc]
-  (let [abs (if (= rel "") abs-root (str abs-root "/" rel))
-        entry (host/lstat h abs)]
-    (if (nil? entry)
-      acc
-      (let [entry (cond-> entry (= :symlink (:type entry)) (assoc :target (host/read-link h abs)))
-            acc (if (= rel "") acc (assoc acc rel entry))]
-        (if (= :dir (:type entry))
-          (reduce (fn [acc child] (walk! h abs-root (join rel child) acc))
-                  acc
-                  (sort (host/list-dir h abs)))
-          acc)))))
+(defn- entry-at
+  "`abs`'s `lstat` entry, `:target` attached on a symlink; nil when absent."
+  [h abs]
+  (when-let [entry (host/lstat h abs)]
+    (cond-> entry (= :symlink (:type entry)) (assoc :target (host/read-link h abs)))))
+
+(defn- children
+  "Name-sorted `[name entry]` pairs under directory `abs`: one
+  `host/list-dir-stat` call when the host batches (`host/DirStat`), else
+  `list-dir` plus `entry-at` per child — a child gone by then is skipped."
+  [h abs]
+  (sort-by first
+           (or (when (satisfies? host/DirStat h) (host/list-dir-stat h abs))
+               (keep (fn [name] (when-let [e (entry-at h (str abs "/" name))] [name e]))
+                     (host/list-dir h abs)))))
+
+(defn- walk! [h abs rel acc]
+  (reduce (fn [acc [name entry]]
+            (let [rel (join rel name)
+                  acc (assoc acc rel entry)]
+              (if (= :dir (:type entry))
+                (walk! h (str abs "/" name) rel acc)
+                acc)))
+          acc
+          (children h abs)))
 
 (defn snapshot
   "Walk `path` into an immutable sorted-map snapshot: relative-path string
@@ -53,7 +66,9 @@
   [path opts]
   (let [h (or (:host opts) (throw (ex-info "fs/snapshot requires :host in opts" {:opts opts})))
         root (host/realpath h path)]
-    (walk! h root "" (sorted-map))))
+    (if (= :dir (:type (host/lstat h root)))
+      (walk! h root "" (sorted-map))
+      (sorted-map))))
 
 (defn entries
   "`[path entry]` pairs, path-sorted. `(->> (fs/entries snap) (filter ...))`

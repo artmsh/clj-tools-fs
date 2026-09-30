@@ -18,6 +18,15 @@
   `available?` below rather than assuming them — a clz older than that
   loads this file fine and only fails when a method runs.
 
+  `fs/list-dir-stat` (art/clz#352, clz v51) is newer still, and optional:
+  it backs `tools.fs.host/DirStat`, decision 13's batched readdir+stat.
+  `host` probes for it once (`batched-walk?`) and a v49/v50 host answers nil
+  from `list-dir-stat`, so `tools.fs/snapshot` walks per-entry there
+  instead of failing. What batching buys is not speed (upstream measured
+  the two within a millisecond per 3000 entries) but one value per child
+  and a child `lstat`/`readlink` anchored on the directory's own fd rather
+  than re-walking the full path.
+
   Four protocol contracts are *not* free here and are enforced in this
   namespace rather than by the builtin underneath:
 
@@ -66,7 +75,7 @@
     :blake3 (crypto/blake3 s)
     :sha-256 (crypto/sha256 s)))
 
-(defrecord ClzHost []
+(defrecord ClzHost [batched?]
   tools.fs.host/Host
 
   (lstat [_ path]
@@ -210,8 +219,17 @@
                               ; see that namespace's docstring.)
      :watch-tier :poll        ; no native watch adapter on any host yet.
      :hash-algs hash/algs     ; both, and both accelerated — no fallback.
-     :parallel-hash? false})) ; clz has no threads (art/clj-tools-fs#7), so
+     :parallel-hash? false})  ; clz has no threads (art/clj-tools-fs#7), so
                               ; `with-attrs` hashes sequentially here.
+
+  tools.fs.host/DirStat
+  (list-dir-stat [_ path]
+    ;; Each map is already an `lstat` map plus `:name`, and `:target` on a
+    ;; symlink — same fields, same builtin underneath (`lstatAt` on the
+    ;; directory fd). A child gone mid-scan is dropped by the builtin, which
+    ;; is this protocol's contract too.
+    (when batched?
+      (mapv (fn [e] [(:name e) (dissoc e :name)]) (fs/list-dir-stat path)))))
 
 (defn available?
   "Does this clz build actually carry the art/clz#341 primitives? True on
@@ -225,7 +243,16 @@
     true
     (catch Exception _ false)))
 
+(defn batched-walk?
+  "Does this clz build carry `fs/list-dir-stat` (art/clz#352, clz v51+)?
+  Decides whether `host` batches its snapshot walk."
+  []
+  (try
+    (fs/list-dir-stat "/")
+    true
+    (catch Exception _ false)))
+
 (defn host
   "The clz `Host`. `(fs/snapshot path {:host (clz/host)})`."
   []
-  (->ClzHost))
+  (->ClzHost (batched-walk?)))
