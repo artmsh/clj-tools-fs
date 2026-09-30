@@ -276,8 +276,9 @@
      :watch-tier :poll       ; no native watch adapter yet (live! is post-wave-3).
      :hash-algs hash/algs    ; both vendored (:blake3 default) and JDK (:sha-256),
                               ; charter decision 7.
-     :parallel-hash? true})) ; both JVM Clojure and bb have real `future`s — verified
+     :parallel-hash? true    ; both JVM Clojure and bb have real `future`s — verified
                               ; on bb too, same reasoning as :durability-max above.
+     :resolution :path}))    ; java.nio exposes no *at() family (see rename! above).
 
 (defn host
   "The reference JVM `Host`. `(fs/snapshot path {:host (jvm/host)})`."

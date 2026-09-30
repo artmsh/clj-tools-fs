@@ -125,8 +125,8 @@
       (host/make-symlink! h (str root "/to-file") "a.txt")
       (host/make-symlink! h (str root "/d/to-dir") "e")
       (host/make-symlink! h (str root "/dangling") "nope")
-      (let [batched (fs/snapshot root {:host (clz/->ClzHost true)})
-            per-entry (fs/snapshot root {:host (clz/->ClzHost false)})]
+      (let [batched (fs/snapshot root {:host (clz/->ClzHost true false)})
+            per-entry (fs/snapshot root {:host (clz/->ClzHost false false)})]
         (is (= ["a.txt" "d" "d/e" "d/e/deep.txt" "d/to-dir" "dangling" "empty" "to-file"]
                (keys batched)))
         (is (= per-entry batched))
@@ -387,7 +387,10 @@
          which clz could not run anyway (it needs int-array)")
     (is (false? (:parallel-hash? caps))
         "clz has no threads; this is the one capability that differs from
-         the JVM host, and with-attrs must not spawn futures here")))
+         the JVM host, and with-attrs must not spawn futures here")
+    (is (= (if (clz/anchored-resolution?) :dirfd :path) (:resolution caps))
+        "what snapshot/apply! get once they anchor this host on their root")
+    (is (= :path (:resolution (fs/host-capabilities (clz/->ClzHost true false)))))))
 
 (deftest apply-throws-before-any-io-when-durability-exceeds-host-max
   ;; :barrier is this host's max, so the check can only be exercised
@@ -632,6 +635,16 @@
 
 (def ^:private corpus-path "test/tools/fs/oracle_corpus.edn")
 
+(deftest oracle-corpus-replays-on-the-path-tier-too
+  ;; The test above runs anchored whenever this clz has handles; this one
+  ;; pins the fallback tier to the same corpus.
+  (doseq [{:keys [seed expected]} (edn/read-string (slurp corpus-path))]
+    (with-tmp-tree [root]
+      (let [{:keys [applied match? real]} (replay/run-seed (clz/->ClzHost true false) root seed)]
+        (is (= :ok (:status applied)) (str "seed " seed " applied"))
+        (is match? (str "seed " seed ": real tree diverged from simulate"))
+        (is (= expected real) (str "seed " seed ": diverged from the recorded projection"))))))
+
 (deftest oracle-corpus-replays-against-a-real-clz-filesystem
   (testing "apply! + re-snapshot ≡ simulate ≡ the corpus' recorded
             projection — the same seeds tools.fs.replay-test already
@@ -644,3 +657,113 @@
           (is match? (str "seed " seed ": real tree diverged from simulate"))
           (is (= expected real)
               (str "seed " seed ": real tree diverged from the recorded projection")))))))
+
+;; --- dirfd-anchored resolution (charter decision 2, art/clj-tools-fs#41)
+
+(def ^:private path-tier (clz/->ClzHost true false))
+
+(defmacro ^:private when-anchored [& body]
+  `(if-not (clz/anchored-resolution?)
+     (println "   anchored test skipped — this clz predates art/clz#492")
+     (do ~@body)))
+
+(defn- shape
+  "A snapshot minus the identity and clock fields two trees never share."
+  [snap]
+  (into (sorted-map)
+        (map (fn [[k e]] [k (select-keys e [:type :size :mode :target])]))
+        snap))
+
+(deftest anchor-matches-both-spellings-of-the-root
+  (when-anchored
+    (with-tmp-tree [root]
+      (spit (str root "/a.txt") "x")
+      (let [real (host/realpath h root)
+            a (host/anchor h root)]
+        (is (not (identical? h a)))
+        (is (= :file (:type (host/lstat a (str root "/a.txt")))))
+        (is (= :file (:type (host/lstat a (str real "/a.txt")))))
+        (is (= :dirfd (:resolution (host/capabilities a))))
+        (is (identical? path-tier (host/anchor path-tier root)) "no handles, no anchor")
+        (is (identical? h (host/anchor h (str root "/missing"))) "nothing to anchor on")))))
+
+(deftest anchored-and-path-tiers-apply-the-same-plan-identically
+  ;; Every op kind, journaled so `rm` trash-stages across the anchor
+  ;; boundary, then rolled back so the reverse renames cross it too.
+  (when-anchored
+    (let [plan [(fs/mkdir "d")
+                (fs/mkdir "d/e")
+                (fs/write "d/a.txt" "hello")
+                (fs/write "d/e/b.txt" "bye")
+                (fs/copy "d/a.txt" "d/c.txt")
+                (fs/symlink "d/to-a" "a.txt")
+                (fs/symlink "dangling" "nope")
+                (fs/chmod "d/a.txt" 384)
+                (fs/utimes "d/c.txt" 1234000)
+                (fs/mv "d/e" "d/f")]
+          run (fn [host-impl]
+                (with-tmp-tree+journal [root journal-path]
+                  (let [r1 (fs/apply! root plan {:host host-impl :durability :barrier})
+                        r2 (fs/apply! root [(fs/rm "d/c.txt")] {:host host-impl :journal journal-path})
+                        after (fs/snapshot root {:host host-impl})
+                        _ (fs/rollback! root {:host host-impl :journal journal-path})
+                        rolled (fs/snapshot root {:host host-impl})]
+                    {:status [(:status r1) (:status r2)]
+                     :after (shape after)
+                     :rolled (shape rolled)
+                     :mtime (:mtime-ms (fs/get-entry rolled "d/c.txt"))})))
+          anchored (run h)
+          path (run path-tier)]
+      (is (= [:ok :ok] (:status anchored)))
+      (is (= path anchored))
+      (is (= 1234000 (:mtime anchored)))
+      (is (nil? (get (:after anchored) "d/c.txt")))
+      (is (= 384 (bit-and 4095 (:mode (get (:rolled anchored) "d/a.txt"))))))))
+
+(deftest a-symlink-planted-over-an-ancestor-cannot-redirect-a-write
+  ;; `:write`'s `:pre` lstats the immediate parent only, so swap the
+  ;; grandparent: `a/b` still lstats as a directory through the path tier
+  ;; (it follows `a`), and the write lands outside the tree. Anchored, the
+  ;; descent refuses `a` itself.
+  (when-anchored
+    (doseq [[label host-impl escapes?] [["path" path-tier true] ["anchored" h false]]]
+      (with-tmp-tree [root]
+        (with-tmp-tree [outside]
+          (host/make-dir! h (str root "/a"))
+          (host/make-dir! h (str root "/a/b"))
+          (host/make-dir! h (str outside "/b"))
+          (let [plan [(fs/write "a/b/new.txt" "payload")]]
+            (host/rename! h (str root "/a") (str root "/a-old"))
+            (host/make-symlink! h (str root "/a") outside)
+            (let [outcome (try (fs/apply! root plan {:host host-impl})
+                               (catch Exception e (ex-data e)))]
+              (is (= escapes? (some? (host/lstat h (str outside "/b/new.txt"))))
+                  (str label ": write escaped through the planted symlink?"))
+              (when-not escapes?
+                (is (= :symlink-ancestor (:reason outcome)) label)))))))))
+
+(deftest anchored-refuses-dot-segments
+  (when-anchored
+    (with-tmp-tree [root]
+      (let [a (host/anchor h root)]
+        (is (threw? #(host/lstat a (str root "/../etc"))))))))
+
+(deftest anchored-operations-close-every-handle-they-open
+  ;; Each anchored call opens root-to-parent handles; one missed close per
+  ;; call exhausts descriptors only on a long enough run, so count them.
+  ;; clz has no `fs` builtin in reach here (see rm-tree!), but the host's
+  ;; own list-dir over /dev/fd lists this process's open descriptors.
+  (when-anchored
+    (with-tmp-tree [root]
+      (let [open-fds #(count (host/list-dir path-tier "/dev/fd"))
+            before (open-fds)]
+        (fs/apply! root [(fs/mkdir "a") (fs/mkdir "a/b") (fs/write "a/b/f" "x")
+                         (fs/symlink "a/b/l" "f") (fs/mv "a/b/f" "a/b/g")]
+                   {:host h})
+        (dotimes [_ 20] (fs/snapshot root {:host h}))
+        (let [a (host/anchor h root)]
+          (dotimes [_ 20]
+            (host/lstat a (str root "/a/b/g"))
+            (host/lstat a (str root "/a/missing/x"))
+            (try (host/lstat a (str root "/a/b/l/x")) (catch Exception _ nil))))
+        (is (= before (open-fds)))))))

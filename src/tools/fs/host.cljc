@@ -165,3 +165,21 @@
     per-entry walk omits one whose `lstat` answers nil. nil means this host
     cannot batch after all (its runtime lacks the primitive), and the
     caller falls back to the per-entry walk."))
+
+(defprotocol Anchor
+  "Optional: charter art/clj-tools-fs#1 decision 2's dirfd-anchored
+  resolution (art/clj-tools-fs#41). `tools.fs/snapshot`, `apply!`,
+  `recover!` and `rollback!` call `anchor` on their root when the host
+  satisfies this, and use what it returns for that one call."
+
+  (anchor [host root]
+    "A `Host` equivalent to `host`, except that a path at or under `root`
+    resolves by never-follow descent from `root` itself: every ancestor
+    between `root` and the path's last component is opened relative to
+    its parent and refused if it is a symlink, so a component swapped for
+    a symlink after a `snapshot` cannot redirect a later read or write
+    outside the tree. `root` is trusted as given, including any symlinks
+    in its own path. Paths outside `root` (a journal, an external `copy`
+    source) behave exactly as on `host`. Returns `host` itself when this
+    host cannot anchor after all (its runtime lacks the primitives) or
+    `root` does not exist."))

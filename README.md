@@ -15,17 +15,27 @@ caller as `(:host opts)`. The core — `tools.fs`, `plan`, `selector`, the
 differ, `folding`, the journal record format — is pure `.cljc` with no IO of
 its own, and runs unmodified on all three runtimes.
 
-| Host          | Status    | Adapter                | `:durability-max` | `:hash-algs`        | `:parallel-hash?` |
-| ------------- | --------- | ---------------------- | ----------------- | ------------------- | ----------------- |
-| JVM Clojure   | reference | `tools.fs.host.jvm`    | `:barrier`        | vendored BLAKE3, JDK SHA-256 | yes      |
-| Babashka      | supported | `tools.fs.host.jvm`    | `:barrier`        | same (bb is a JVM)  | yes               |
-| clz | supported | `tools.fs.host.clz` | `:barrier` | Zig-accelerated BLAKE3 + SHA-256 | no — clz has no threads |
+| Host          | Status    | Adapter                | `:durability-max` | `:hash-algs`        | `:parallel-hash?` | `:resolution` |
+| ------------- | --------- | ---------------------- | ----------------- | ------------------- | ----------------- | ------------- |
+| JVM Clojure   | reference | `tools.fs.host.jvm`    | `:barrier`        | vendored BLAKE3, JDK SHA-256 | yes      | `:path`       |
+| Babashka      | supported | `tools.fs.host.jvm`    | `:barrier`        | same (bb is a JVM)  | yes               | `:path`       |
+| clz | supported | `tools.fs.host.clz` | `:barrier` | Zig-accelerated BLAKE3 + SHA-256 | no — clz has no threads | `:dirfd` |
 
 The two adapters are separate plain `.clj` files, never required from the
 `.cljc` core, so each runtime loads only the one it can run. clz's sits on
 the lstat-level primitives art/clz#341 (clz#341)
 added for this protocol (clz v49+); on an older clz the core still loads and
 `script/test-all.sh` skips that one leg rather than failing it.
+
+`:resolution :dirfd` is charter decision 2's hardening
+(#41 (clj-tools-fs#41)). On clz with directory
+handles (art/clz#492 (clz#492)), `snapshot`,
+`apply!`, `recover!` and `rollback!` resolve every path under their root by
+never-follow descent from the root's own handle. A directory swapped for a
+symlink between `snapshot` and `apply!` is refused with `{:reason
+:symlink-ancestor}` instead of redirecting the write outside the tree.
+`java.nio` has no `*at()` family, so the JVM/bb host stays `:path`, and so
+does a clz that predates the handles.
 
 The oracle — `apply!` + re-snapshot ≡ `simulate` — is replayed over the same
 committed corpus against a *real* filesystem on every host

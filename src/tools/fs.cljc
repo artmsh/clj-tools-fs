@@ -44,6 +44,12 @@
                (keep (fn [name] (when-let [e (entry-at h (str abs "/" name))] [name e]))
                      (host/list-dir h abs)))))
 
+(defn- anchored
+  "`h` anchored on `root` when it can be (`host/Anchor`, charter decision
+  2), else `h` itself."
+  [h root]
+  (if (satisfies? host/Anchor h) (host/anchor h root) h))
+
 (defn- walk! [h abs rel acc]
   (reduce (fn [acc [name entry]]
             (let [rel (join rel name)
@@ -65,7 +71,8 @@
   (required)."
   [path opts]
   (let [h (or (:host opts) (throw (ex-info "fs/snapshot requires :host in opts" {:opts opts})))
-        root (host/realpath h path)]
+        root (host/realpath h path)
+        h (anchored h root)]
     (if (= :dir (:type (host/lstat h root)))
       (walk! h root "" (sorted-map))
       (sorted-map))))
@@ -492,7 +499,7 @@
   Returns `{:status :ok :completed [...]}` or `{:status :aborted :completed
   [...] :remaining [...] :failure {:op :clause}}`."
   [root plan opts]
-  (let [h (or (:host opts) (throw (ex-info "fs/apply! requires :host in opts" {:opts opts})))
+  (let [h (anchored (or (:host opts) (throw (ex-info "fs/apply! requires :host in opts" {:opts opts}))) root)
         durability (:durability opts :fsync)
         journal-path (:journal opts)
         abs (fn [p] (str root "/" p))
@@ -540,7 +547,7 @@
   n}` — `:journal` is required; `:durability` is applied to the remaining
   ops and to the journal's own `:end` record, defaulting to `:fsync`."
   [root opts]
-  (let [h (or (:host opts) (throw (ex-info "fs/recover! requires :host in opts" {:opts opts})))
+  (let [h (anchored (or (:host opts) (throw (ex-info "fs/recover! requires :host in opts" {:opts opts}))) root)
         journal-path (or (:journal opts) (throw (ex-info "fs/recover! requires :journal in opts" {:opts opts})))
         durability (:durability opts :fsync)
         stale-ms (:lock-stale-ms opts journal/default-stale-ms)
@@ -627,7 +634,7 @@
   `opts`: `{:host host-impl :journal path :lock-stale-ms n}` — `:journal`
   is required."
   [root opts]
-  (let [h (or (:host opts) (throw (ex-info "fs/rollback! requires :host in opts" {:opts opts})))
+  (let [h (anchored (or (:host opts) (throw (ex-info "fs/rollback! requires :host in opts" {:opts opts}))) root)
         journal-path (or (:journal opts) (throw (ex-info "fs/rollback! requires :journal in opts" {:opts opts})))
         stale-ms (:lock-stale-ms opts journal/default-stale-ms)
         state (journal/journal-state h journal-path)]
@@ -643,4 +650,12 @@
         (journal/release-lock! h journal-path)
         {:status :ok :undone (mapv second undo-order)}))))
 
-(defn host-capabilities [h] (host/capabilities h))
+(defn host-capabilities
+  "`h`'s capability map: `:durability-max` (`:none`/`:fsync`/`:barrier`),
+  `:folding-tier`, `:watch-tier`, `:hash-algs`, `:parallel-hash?`, and
+  `:resolution` — `:dirfd` when `snapshot`/`apply!`/`recover!`/`rollback!`
+  resolve paths under their root by never-follow descent from it
+  (`tools.fs.host/Anchor`, charter decision 2), `:path` when every path
+  is resolved from the filesystem root on each call."
+  [h]
+  (host/capabilities h))
